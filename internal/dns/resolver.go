@@ -5,6 +5,7 @@ package dns
 import (
 	"context"
 	"net"
+	"slices"
 	"time"
 )
 
@@ -13,59 +14,117 @@ import (
 const SystemResolver = ""
 
 // Well-known public resolvers, as "host:port" addresses suitable for
-// Resolvers.
+// Lookup.
 const (
 	Cloudflare = "1.1.1.1:53"
 	Google     = "8.8.8.8:53"
 )
 
-// DialTimeout bounds how long a single resolver dial may take, as a
-// fallback when the caller's context has no deadline of its own.
-const DialTimeout = 5 * time.Second
+// Defaults used for zero-valued Options fields.
+const (
+	DefaultSamples = 3
+	DefaultTimeout = 5 * time.Second
+)
 
-// Result is the outcome of resolving one host against one resolver.
-type Result struct {
-	Resolver string
+// Options tunes a lookup. Zero values select the defaults.
+type Options struct {
+	Samples int           // lookups per resolver
+	Timeout time.Duration // per sample
+}
+
+// Sample is the outcome of a single timed lookup.
+type Sample struct {
 	IPs      []net.IP
 	Duration time.Duration
 	Err      error
 }
 
-// Lookup resolves host against each of the given resolver addresses and
-// times each lookup independently. A resolver address is either
+// Result summarizes the samples taken against one resolver.
+type Result struct {
+	Resolver string
+	IPs      []net.IP // from the first successful sample
+	// Duration is the median of the successful samples, or zero if none
+	// succeeded.
+	Duration time.Duration
+	Samples  []Sample // in the order taken
+	// Err is the last failure if no sample succeeded, and nil otherwise.
+	// Check Samples for partial failures.
+	Err error
+}
+
+// Lookup resolves host against each of the given resolver addresses,
+// sampling each one several times in sequence. A resolver address is either
 // SystemResolver (the OS default) or a "host:port" address such as
 // Cloudflare or Google. Results are returned in the same order as
 // resolvers.
-func Lookup(ctx context.Context, host string, resolvers []string) []Result {
+func Lookup(ctx context.Context, host string, resolvers []string, opts Options) []Result {
 	results := make([]Result, len(resolvers))
 	for i, resolverAddr := range resolvers {
-		results[i] = lookupOne(ctx, host, resolverAddr)
+		results[i] = lookupOne(ctx, host, resolverAddr, opts)
 	}
 	return results
 }
 
-func lookupOne(ctx context.Context, host, resolverAddr string) Result {
+func lookupOne(ctx context.Context, host, resolverAddr string, opts Options) Result {
+	if opts.Samples <= 0 {
+		opts.Samples = DefaultSamples
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = DefaultTimeout
+	}
+
 	resolver := &net.Resolver{}
 	if resolverAddr != SystemResolver {
 		resolver.PreferGo = true
+		// Only the server is overridden. Passing network through keeps the
+		// standard behavior: UDP first, TCP if the answer is truncated.
 		resolver.Dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
-			// DNS over TCP, even for the initial query: keeps dial
-			// behavior (refused vs. timed out) deterministic across
-			// platforms, since a plain UDP "dial" never fails on its
-			// own — only a later read would notice no response.
-			d := net.Dialer{Timeout: DialTimeout}
-			return d.DialContext(ctx, "tcp", resolverAddr)
+			var d net.Dialer
+			return d.DialContext(ctx, network, resolverAddr)
 		}
 	}
 
+	result := Result{Resolver: resolverAddr}
+	var succeeded []time.Duration
+	for range opts.Samples {
+		s := takeSample(ctx, resolver, host, opts.Timeout)
+		result.Samples = append(result.Samples, s)
+		if s.Err != nil {
+			result.Err = s.Err
+		} else {
+			if len(succeeded) == 0 {
+				result.IPs = s.IPs
+			}
+			succeeded = append(succeeded, s.Duration)
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+
+	if len(succeeded) > 0 {
+		result.Duration = median(succeeded)
+		result.Err = nil
+	}
+	return result
+}
+
+func takeSample(ctx context.Context, resolver *net.Resolver, host string, timeout time.Duration) Sample {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	start := time.Now()
 	ips, err := resolver.LookupIP(ctx, "ip", host)
-	duration := time.Since(start)
+	return Sample{IPs: ips, Duration: time.Since(start), Err: err}
+}
 
-	return Result{
-		Resolver: resolverAddr,
-		IPs:      ips,
-		Duration: duration,
-		Err:      err,
+// median returns the middle value of a non-empty slice, averaging the two
+// middle values when there is an even number.
+func median(durations []time.Duration) time.Duration {
+	sorted := slices.Sorted(slices.Values(durations))
+	middle := len(sorted) / 2
+	if len(sorted)%2 == 1 {
+		return sorted[middle]
 	}
+	return (sorted[middle-1] + sorted[middle]) / 2
 }

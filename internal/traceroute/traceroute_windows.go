@@ -117,8 +117,8 @@ func parseReply(buf []byte) echoReply {
 }
 
 func apiProber(send sendFunc, dst net.IP) probeFunc {
-	return func(ctx context.Context, ttl int, timeout time.Duration) (Hop, bool, error) {
-		hop := Hop{TTL: ttl, Address: NoReply}
+	return func(ctx context.Context, ttl int, timeout time.Duration) (Probe, bool, error) {
+		probe := Probe{Address: NoReply}
 
 		cappedByContext := false
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < timeout {
@@ -129,42 +129,42 @@ func apiProber(send sendFunc, dst net.IP) probeFunc {
 		status := reply.status
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return hop, false, ctxErr
+				return probe, false, ctxErr
 			}
 			var errno syscall.Errno
 			if !errors.As(err, &errno) {
-				hop.Err = fmt.Errorf("%w: %w", ErrProbeFailed, err)
-				return hop, false, nil
+				probe.Err = fmt.Errorf("%w: %w", ErrProbeFailed, err)
+				return probe, false, nil
 			}
 			status = uint32(errno)
 		}
 
 		if status == ipReqTimedOut {
 			if cappedByContext {
-				return hop, false, context.DeadlineExceeded
+				return probe, false, context.DeadlineExceeded
 			}
-			return hop, false, nil
+			return probe, false, nil
 		}
 		if err != nil {
-			hop.Err = statusError(status)
-			return hop, false, nil
+			probe.Err = statusError(status)
+			return probe, false, nil
 		}
 
-		hop.Address = reply.addr.String()
-		hop.RTT = reply.rtt
+		probe.Address = reply.addr.String()
+		probe.RTT = reply.rtt
 		switch {
 		case status == ipSuccess:
-			hop.Final = true
-			return hop, true, nil
+			probe.Final = true
+			return probe, true, nil
 		case status == ipTTLExpiredTransit:
-			return hop, false, nil
+			return probe, false, nil
 		case status >= ipDestNetUnreachable && status <= ipDestPortUnreachable:
-			hop.Err = ErrUnreachable
-			hop.Final = reply.addr.Equal(dst)
-			return hop, true, nil
+			probe.Err = ErrUnreachable
+			probe.Final = reply.addr.Equal(dst)
+			return probe, true, nil
 		default:
-			hop.Err = statusError(status)
-			return hop, false, nil
+			probe.Err = statusError(status)
+			return probe, false, nil
 		}
 	}
 }

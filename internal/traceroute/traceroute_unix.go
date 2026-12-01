@@ -89,24 +89,25 @@ func localAddrFor(dst net.IP) string {
 	return c.LocalAddr().(*net.UDPAddr).IP.String()
 }
 
-// rawProber sends the echo request for one TTL and waits for the matching
-// reply.
+// rawProber sends an echo request and waits for the matching reply.
 func rawProber(conn packetConn, dst net.IP, id int) probeFunc {
-	return func(ctx context.Context, ttl int, timeout time.Duration) (Hop, bool, error) {
-		hop := Hop{TTL: ttl, Address: NoReply}
+	seq := 0
+	return func(ctx context.Context, ttl int, timeout time.Duration) (Probe, bool, error) {
+		probe := Probe{Address: NoReply}
 
-		// The TTL doubles as the sequence number, so late replies to earlier
-		// probes are not mistaken for this one.
+		// A new sequence number per probe, so a late reply to an earlier one
+		// is not mistaken for this one.
+		seq = (seq + 1) & 0xffff
 		request := icmp.Message{
 			Type: ipv4.ICMPTypeEcho,
-			Body: &icmp.Echo{ID: id, Seq: ttl, Data: []byte("whyslow")},
+			Body: &icmp.Echo{ID: id, Seq: seq, Data: []byte("whyslow")},
 		}
 		packet, err := request.Marshal(nil)
 		if err != nil {
-			return hop, false, fmt.Errorf("build probe: %w", err)
+			return probe, false, fmt.Errorf("build probe: %w", err)
 		}
 		if err := conn.SetTTL(ttl); err != nil {
-			return hop, false, fmt.Errorf("set TTL %d: %w", ttl, err)
+			return probe, false, fmt.Errorf("set TTL %d: %w", ttl, err)
 		}
 
 		start := time.Now()
@@ -116,15 +117,15 @@ func rawProber(conn packetConn, dst net.IP, id int) probeFunc {
 			deadline, cappedByContext = d, true
 		}
 		if err := conn.SetReadDeadline(deadline); err != nil {
-			return hop, false, fmt.Errorf("set read deadline: %w", err)
+			return probe, false, fmt.Errorf("set read deadline: %w", err)
 		}
 		// Checked after setting the deadline so a concurrent cancel is not lost.
 		if err := ctx.Err(); err != nil {
-			return hop, false, err
+			return probe, false, err
 		}
 		if _, err := conn.WriteTo(packet, &net.IPAddr{IP: dst}); err != nil {
-			hop.Err = fmt.Errorf("%w: %w", ErrProbeFailed, err)
-			return hop, false, nil
+			probe.Err = fmt.Errorf("%w: %w", ErrProbeFailed, err)
+			return probe, false, nil
 		}
 
 		buf := make([]byte, 1500)
@@ -132,30 +133,30 @@ func rawProber(conn packetConn, dst net.IP, id int) probeFunc {
 			n, peer, err := conn.ReadFrom(buf)
 			if err != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
-					return hop, false, ctxErr
+					return probe, false, ctxErr
 				}
 				var netErr net.Error
 				if !errors.As(err, &netErr) || !netErr.Timeout() {
-					return hop, false, fmt.Errorf("read reply for TTL %d: %w", ttl, err)
+					return probe, false, fmt.Errorf("read reply for TTL %d: %w", ttl, err)
 				}
 				if cappedByContext {
-					return hop, false, context.DeadlineExceeded
+					return probe, false, context.DeadlineExceeded
 				}
-				return hop, false, nil
+				return probe, false, nil
 			}
 			rtt := time.Since(start)
 
-			kind := classify(buf[:n], dst, id, ttl)
+			kind := classify(buf[:n], dst, id, seq)
 			if kind == unrelated {
 				continue
 			}
-			hop.Address = peer.String()
-			hop.RTT = rtt
+			probe.Address = peer.String()
+			probe.RTT = rtt
 			if kind == unreachable {
-				hop.Err = ErrUnreachable
+				probe.Err = ErrUnreachable
 			}
-			hop.Final = kind == echoReply || (kind == unreachable && hop.Address == dst.String())
-			return hop, kind != timeExceeded, nil
+			probe.Final = kind == echoReply || (kind == unreachable && probe.Address == dst.String())
+			return probe, kind != timeExceeded, nil
 		}
 	}
 }

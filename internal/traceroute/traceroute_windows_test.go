@@ -31,7 +31,8 @@ func noReply(code uint32) sendResult {
 	return sendResult{err: syscall.Errno(code)}
 }
 
-// scripted plays back one result per TTL; later TTLs time out.
+// scripted plays back one result per TTL; later TTLs time out. Tests using it
+// send one probe per hop unless they say otherwise.
 func scripted(results ...sendResult) sendFunc {
 	return func(ttl int, _ time.Duration) (echoReply, error) {
 		if ttl > len(results) {
@@ -97,7 +98,7 @@ func TestAPIProber(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			probe := apiProber(scripted(tc.results...), testDst)
-			hops, err := run(context.Background(), probe, Options{MaxHops: tc.maxHops})
+			hops, err := run(context.Background(), probe, Options{MaxHops: tc.maxHops, Probes: 1})
 			if err != nil {
 				t.Fatalf("run: %v", err)
 			}
@@ -108,12 +109,12 @@ func TestAPIProber(t *testing.T) {
 
 func TestAPIProberKeepsFailureCause(t *testing.T) {
 	probe := apiProber(scripted(noReply(uint32(windows.ERROR_NOT_ENOUGH_MEMORY))), testDst)
-	hop, _, err := probe(context.Background(), 1, time.Second)
+	p, _, err := probe(context.Background(), 1, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !errors.Is(hop.Err, windows.ERROR_NOT_ENOUGH_MEMORY) {
-		t.Errorf("Err = %v, want it to wrap ERROR_NOT_ENOUGH_MEMORY", hop.Err)
+	if !errors.Is(p.Err, windows.ERROR_NOT_ENOUGH_MEMORY) {
+		t.Errorf("Err = %v, want it to wrap ERROR_NOT_ENOUGH_MEMORY", p.Err)
 	}
 }
 
