@@ -1,4 +1,4 @@
 /whyslow
-/whyslow.exe
+*.exe
 *.test
 *.out
