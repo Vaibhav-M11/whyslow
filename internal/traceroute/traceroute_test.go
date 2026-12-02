@@ -394,3 +394,48 @@ func TestTraceLive(t *testing.T) {
 		t.Error("no intermediate hop answered; ICMP time exceeded replies are not arriving")
 	}
 }
+
+func TestRunReportsEachHopAsItCompletes(t *testing.T) {
+	var reported []Hop
+	var probesAtReport []int
+	probes := 0
+	probe := func(_ context.Context, ttl int, _ time.Duration) (Probe, bool, error) {
+		probes++
+		return Probe{Address: "198.51.100.1", Final: ttl == 3}, ttl == 3, nil
+	}
+
+	res, err := run(context.Background(), probe, Options{Probes: 2, OnHop: func(h Hop) {
+		reported = append(reported, h)
+		probesAtReport = append(probesAtReport, probes)
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertHops(t, reported, res.Hops)
+	// Each hop arrives right after its own probes, not at the end.
+	if !slices.Equal(probesAtReport, []int{2, 4, 6}) {
+		t.Errorf("probes sent when each hop was reported = %v, want [2 4 6]", probesAtReport)
+	}
+}
+
+func TestRunDoesNotReportTheHopCutOffByTheBudget(t *testing.T) {
+	var reported []Hop
+	probe := func(ctx context.Context, ttl int, _ time.Duration) (Probe, bool, error) {
+		if ttl == 1 {
+			return Probe{Address: "198.51.100.1"}, false, nil
+		}
+		<-ctx.Done()
+		return Probe{}, false, ctx.Err()
+	}
+
+	res, err := run(context.Background(), probe, Options{Budget: 50 * time.Millisecond, OnHop: func(h Hop) {
+		reported = append(reported, h)
+	}})
+	if err != nil || res.Stop != StopBudget {
+		t.Fatalf("stop = %v, err = %v; want %v", res.Stop, err, StopBudget)
+	}
+	if len(reported) != 1 {
+		t.Errorf("%d hops reported, want only the completed one", len(reported))
+	}
+}

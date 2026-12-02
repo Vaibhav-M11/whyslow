@@ -4,15 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 
 	"github.com/spf13/cobra"
 
 	"whyslow/internal/runner"
+	"whyslow/internal/traceroute"
 )
 
-type runFunc func(ctx context.Context, target string) (runner.Report, error)
+type runFunc func(ctx context.Context, target string, onEvent func(runner.Event)) (runner.Report, error)
 
 func newRootCmd(run runFunc) *cobra.Command {
 	cmd := &cobra.Command{
@@ -34,7 +36,7 @@ func newRootCmd(run runFunc) *cobra.Command {
 			}
 
 			fmt.Fprintf(cmd.ErrOrStderr(), "Measuring DNS and tracing the route to %s...\n", target)
-			report, err := run(cmd.Context(), target)
+			report, err := run(cmd.Context(), target, printProgress(cmd.Context(), cmd.ErrOrStderr()))
 			if errors.Is(err, context.Canceled) {
 				return errors.New("interrupted")
 			}
@@ -47,6 +49,27 @@ func newRootCmd(run runFunc) *cobra.Command {
 	// Until the interactive view exists, both modes print the same text.
 	cmd.Flags().Bool("plain", false, "print plain text instead of the interactive view (currently the only output)")
 	return cmd
+}
+
+// printProgress notes on w when each half of the run ends. The report itself
+// goes to stdout once both have.
+func printProgress(ctx context.Context, w io.Writer) func(runner.Event) {
+	return func(event runner.Event) {
+		if ctx.Err() != nil {
+			return // interrupted: nothing finished
+		}
+		switch e := event.(type) {
+		case runner.DNSDone:
+			fmt.Fprintln(w, "DNS lookups finished.")
+		case runner.TraceDone:
+			// StopNone: skipped or failed. The report explains which.
+			if e.Stop == traceroute.StopNone {
+				fmt.Fprintln(w, "Traceroute did not complete.")
+			} else {
+				fmt.Fprintln(w, "Traceroute finished.")
+			}
+		}
+	}
 }
 
 var rootCmd = newRootCmd(runner.New().Run)

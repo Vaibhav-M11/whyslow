@@ -93,6 +93,10 @@ type Options struct {
 	MaxSilentHops int
 	// Budget limits the whole trace, whatever the other limits would allow.
 	Budget time.Duration
+	// OnHop, if set, is called by Trace with each hop as it completes, in TTL
+	// order, matching Result.Hops. It runs on the tracing goroutine, so the
+	// trace waits for it and the time it takes counts against Budget.
+	OnHop func(Hop)
 }
 
 // StopReason says why a trace ended where it did.
@@ -210,6 +214,9 @@ func run(ctx context.Context, probe probeFunc, opts Options) (Result, error) {
 
 		hop := summarize(ttl, probes)
 		hops = append(hops, hop)
+		if opts.OnHop != nil {
+			opts.OnHop(hop)
+		}
 		if done {
 			if errors.Is(hop.Err, ErrUnreachable) {
 				return Result{hops, StopUnreachable}, nil

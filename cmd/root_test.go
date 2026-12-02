@@ -52,7 +52,7 @@ func execute(t *testing.T, run runFunc, args ...string) (stdout, stderr string, 
 
 func TestHealthyOutput(t *testing.T) {
 	var gotTarget string
-	run := func(_ context.Context, target string) (runner.Report, error) {
+	run := func(_ context.Context, target string, _ func(runner.Event)) (runner.Report, error) {
 		gotTarget = target
 		return healthyReport(), nil
 	}
@@ -87,7 +87,7 @@ func TestHealthyOutput(t *testing.T) {
 
 func TestDefaultTarget(t *testing.T) {
 	var gotTarget string
-	run := func(_ context.Context, target string) (runner.Report, error) {
+	run := func(_ context.Context, target string, _ func(runner.Event)) (runner.Report, error) {
 		gotTarget = target
 		return healthyReport(), nil
 	}
@@ -105,7 +105,7 @@ func TestSkippedTraceIsExplained(t *testing.T) {
 	report.Hops = nil
 	report.TraceNote = "Traceroute skipped: it needs raw ICMP sockets, which require root. The diagnosis uses DNS only."
 	report.Diagnosis = diagnostic.Diagnose(report.Lookups, nil)
-	run := func(context.Context, string) (runner.Report, error) { return report, nil }
+	run := func(context.Context, string, func(runner.Event)) (runner.Report, error) { return report, nil }
 
 	out, _, err := execute(t, run)
 	if err != nil {
@@ -130,7 +130,7 @@ func TestFindingsAndFailuresAreShown(t *testing.T) {
 		report.Lookups[i].Results[0] = dns.Result{Resolver: dns.ConfiguredResolver, Err: errors.New("timed out")}
 	}
 	report.Diagnosis = diagnostic.Diagnose(report.Lookups, report.Hops)
-	run := func(context.Context, string) (runner.Report, error) { return report, nil }
+	run := func(context.Context, string, func(runner.Event)) (runner.Report, error) { return report, nil }
 
 	out, _, err := execute(t, run)
 	if err != nil {
@@ -145,7 +145,7 @@ func TestFindingsAndFailuresAreShown(t *testing.T) {
 }
 
 func TestInterruptedAndFailedRuns(t *testing.T) {
-	_, _, err := execute(t, func(context.Context, string) (runner.Report, error) {
+	_, _, err := execute(t, func(context.Context, string, func(runner.Event)) (runner.Report, error) {
 		return runner.Report{}, context.Canceled
 	})
 	if err == nil || err.Error() != "interrupted" {
@@ -153,14 +153,14 @@ func TestInterruptedAndFailedRuns(t *testing.T) {
 	}
 
 	boom := errors.New("boom")
-	_, _, err = execute(t, func(context.Context, string) (runner.Report, error) { return runner.Report{}, boom })
+	_, _, err = execute(t, func(context.Context, string, func(runner.Event)) (runner.Report, error) { return runner.Report{}, boom })
 	if !errors.Is(err, boom) {
 		t.Errorf("err = %v, want the run's error", err)
 	}
 }
 
 func TestTooManyArguments(t *testing.T) {
-	_, _, err := execute(t, func(context.Context, string) (runner.Report, error) { return healthyReport(), nil }, "a", "b")
+	_, _, err := execute(t, func(context.Context, string, func(runner.Event)) (runner.Report, error) { return healthyReport(), nil }, "a", "b")
 	if err == nil {
 		t.Error("two targets were accepted")
 	}
@@ -251,5 +251,55 @@ func TestUnmeasuredLookupsAreShownAsSuch(t *testing.T) {
 	table, note, route := strings.Index(text, "hostname"), strings.Index(text, "30s time limit"), strings.Index(text, "Route (")
 	if table < 0 || note < table || note > route {
 		t.Errorf("the budget note should sit between the DNS table and the route (table %d, note %d, route %d)", table, note, route)
+	}
+}
+
+func TestProgressGoesToStderr(t *testing.T) {
+	cases := []struct {
+		name  string
+		stop  traceroute.StopReason
+		trace string
+	}{
+		{"trace ran", traceroute.StopDestination, "Traceroute finished."},
+		{"trace hit a limit", traceroute.StopSilence, "Traceroute finished."},
+		{"trace skipped or failed", traceroute.StopNone, "Traceroute did not complete."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			run := func(_ context.Context, _ string, onEvent func(runner.Event)) (runner.Report, error) {
+				onEvent(runner.LookupDone{Host: "mariadb.org"})
+				onEvent(runner.HopDone{})
+				onEvent(runner.TraceDone{Stop: tc.stop})
+				onEvent(runner.DNSDone{})
+				return healthyReport(), nil
+			}
+
+			out, errOut, err := execute(t, run)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			want := "Measuring DNS and tracing the route to 8.8.8.8...\n" + tc.trace + "\nDNS lookups finished.\n"
+			if errOut != want {
+				t.Errorf("stderr = %q, want %q", errOut, want)
+			}
+			if strings.Contains(out, "finished") || !strings.HasPrefix(out, "whyslow: ") {
+				t.Errorf("stdout should hold only the report:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestNoProgressAfterAnInterrupt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var w bytes.Buffer
+	progress := printProgress(ctx, &w)
+
+	progress(runner.DNSDone{})
+	progress(runner.TraceDone{})
+
+	if w.Len() != 0 {
+		t.Errorf("printed %q although the run was interrupted", w.String())
 	}
 }

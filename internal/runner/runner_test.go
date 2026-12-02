@@ -29,11 +29,17 @@ func fake() *Runner {
 		},
 		CanTraceroute: func() bool { return true },
 		ResolveTarget: func(context.Context, string) (net.IP, error) { return testIP, nil },
-		Trace: func(context.Context, string, traceroute.Options) (traceroute.Result, error) {
-			return traceroute.Result{Stop: traceroute.StopDestination, Hops: []traceroute.Hop{
+		Trace: func(_ context.Context, _ string, opts traceroute.Options) (traceroute.Result, error) {
+			hops := []traceroute.Hop{
 				{TTL: 1, Address: "198.51.100.1", RTT: 3 * time.Millisecond},
 				{TTL: 2, Address: testIP.String(), RTT: 5 * time.Millisecond, Final: true},
-			}}, nil
+			}
+			if opts.OnHop != nil {
+				for _, hop := range hops {
+					opts.OnHop(hop)
+				}
+			}
+			return traceroute.Result{Stop: traceroute.StopDestination, Hops: hops}, nil
 		},
 	}
 }
@@ -41,7 +47,7 @@ func fake() *Runner {
 func TestRunHealthy(t *testing.T) {
 	r := fake()
 
-	report, err := r.Run(context.Background(), "example.test")
+	report, err := r.Run(context.Background(), "example.test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +91,7 @@ func TestDNSAndTraceRunAtTheSameTime(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		r.Run(context.Background(), "example.test")
+		r.Run(context.Background(), "example.test", nil)
 	}()
 
 	select {
@@ -103,7 +109,7 @@ func TestTraceSkippedWithoutPrivilege(t *testing.T) {
 		return traceroute.Result{}, nil
 	}
 
-	report, err := r.Run(context.Background(), "example.test")
+	report, err := r.Run(context.Background(), "example.test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +131,7 @@ func TestUnresolvableTargetSkipsTraceButKeepsDNS(t *testing.T) {
 	r := fake()
 	r.ResolveTarget = func(context.Context, string) (net.IP, error) { return nil, errors.New("no such host") }
 
-	report, err := r.Run(context.Background(), "nope.invalid")
+	report, err := r.Run(context.Background(), "nope.invalid", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +150,7 @@ func TestTraceFailureKeepsPartialHops(t *testing.T) {
 		return traceroute.Result{Hops: []traceroute.Hop{{TTL: 1, Address: "198.51.100.1", RTT: time.Millisecond}}}, errors.New("socket closed")
 	}
 
-	report, err := r.Run(context.Background(), "example.test")
+	report, err := r.Run(context.Background(), "example.test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +164,7 @@ func TestCancelledRunReturnsTheContextError(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	_, err := fake().Run(ctx, "example.test")
+	_, err := fake().Run(ctx, "example.test", nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v, want context.Canceled", err)
 	}
@@ -192,7 +198,7 @@ func TestTraceEndingEarlyIsExplained(t *testing.T) {
 				return traceroute.Result{Stop: tc.stop, Hops: []traceroute.Hop{{TTL: 1, Address: "198.51.100.1", RTT: time.Millisecond}}}, nil
 			}
 
-			report, err := r.Run(context.Background(), "example.test")
+			report, err := r.Run(context.Background(), "example.test", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -219,11 +225,12 @@ func TestRunnerUsesTheDefaultLimitsItQuotes(t *testing.T) {
 		got = opts
 		return traceroute.Result{}, nil
 	}
-	if _, err := r.Run(context.Background(), "example.test"); err != nil {
+	if _, err := r.Run(context.Background(), "example.test", nil); err != nil {
 		t.Fatal(err)
 	}
-	if got != (traceroute.Options{}) {
-		t.Errorf("Run passed %+v, want the zero Options so that the quoted defaults apply", got)
+	limits := []int{got.MaxHops, got.Probes, got.MaxSilentHops, int(got.Timeout), int(got.Budget)}
+	if slices.ContainsFunc(limits, func(v int) bool { return v != 0 }) {
+		t.Errorf("Run passed %+v, want zero limits so that the quoted defaults apply", got)
 	}
 }
 
@@ -235,16 +242,19 @@ func TestHostnamesAreMeasuredSideBySide(t *testing.T) {
 	allStarted := make(chan struct{})
 	go func() { started.Wait(); close(allStarted) }()
 	r.Lookup = func(ctx context.Context, host string, resolvers []string, opts dns.Options) []dns.Result {
-		started.Done()
-		select {
-		case <-allStarted:
-		case <-time.After(5 * time.Second):
-			t.Error("a lookup waited for the others to start in vain: the hostnames are not being measured side by side")
+		// Each hostname makes one call per resolver; wait on its first.
+		if resolvers[0] == Resolvers[0] {
+			started.Done()
+			select {
+			case <-allStarted:
+			case <-time.After(5 * time.Second):
+				t.Error("a lookup waited for the others to start in vain: the hostnames are not being measured side by side")
+			}
 		}
 		return lookup(ctx, host, resolvers, opts)
 	}
 
-	if _, err := r.Run(context.Background(), "example.test"); err != nil {
+	if _, err := r.Run(context.Background(), "example.test", nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -275,7 +285,7 @@ func TestDNSBudgetLeavesTheRestUnmeasured(t *testing.T) {
 	r.Lookup = stalledAfter(3)
 
 	start := time.Now()
-	report, err := r.Run(context.Background(), "example.test")
+	report, err := r.Run(context.Background(), "example.test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +325,7 @@ func TestDNSBudgetLeavesTheRestUnmeasured(t *testing.T) {
 }
 
 func TestNoDNSNoteWhenEverythingWasMeasured(t *testing.T) {
-	report, err := fake().Run(context.Background(), "example.test")
+	report, err := fake().Run(context.Background(), "example.test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,13 +337,13 @@ func TestNoDNSNoteWhenEverythingWasMeasured(t *testing.T) {
 func TestCancellingIsNotABudgetStop(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := fake()
-	r.Lookup = func(ctx context.Context, _ string, _ []string, _ dns.Options) []dns.Result {
+	r.Lookup = func(ctx context.Context, _ string, resolvers []string, _ dns.Options) []dns.Result {
 		cancel()
 		<-ctx.Done()
-		return nil
+		return []dns.Result{{Resolver: resolvers[0], Unmeasured: true}}
 	}
 
-	report, err := r.Run(ctx, "example.test")
+	report, err := r.Run(ctx, "example.test", nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v, want context.Canceled", err)
 	}

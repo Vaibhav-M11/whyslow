@@ -57,10 +57,12 @@ type Runner struct {
 	// DNSBudget bounds the DNS benchmark. Zero means DefaultDNSBudget.
 	DNSBudget time.Duration
 
+	// Lookup must return one result per resolver, as dns.Lookup does.
 	Lookup        func(ctx context.Context, host string, resolvers []string, opts dns.Options) []dns.Result
 	CanTraceroute func() bool
 	ResolveTarget func(ctx context.Context, target string) (net.IP, error)
-	Trace         func(ctx context.Context, host string, opts traceroute.Options) (traceroute.Result, error)
+	// Trace must call opts.OnHop as traceroute.Trace does.
+	Trace func(ctx context.Context, host string, opts traceroute.Options) (traceroute.Result, error)
 }
 
 // New returns a Runner that measures for real.
@@ -87,26 +89,35 @@ func resolveIPv4(ctx context.Context, target string) (net.IP, error) {
 // Run measures DNS and traces the route to target at the same time, then
 // diagnoses both. If the trace cannot run, it is skipped and the diagnosis
 // rests on DNS alone. The error is non-nil only if ctx ends first.
-func (r *Runner) Run(ctx context.Context, target string) (Report, error) {
+//
+// onEvent, if not nil, is called with progress as it happens; see Event for
+// what it can rely on. It must return promptly: measuring waits for it, and
+// the time it takes counts against the DNS and trace budgets.
+func (r *Runner) Run(ctx context.Context, target string, onEvent func(Event)) (Report, error) {
 	report := Report{Target: target, Resolvers: Resolvers}
+	events := &emitter{onEvent: onEvent}
 
 	// The two goroutines write different fields of report.
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		report.Lookups = r.lookupAll(ctx)
+		report.Lookups = r.lookupAll(ctx, events)
+		// A cancelled run did not run out of time.
+		if ctx.Err() == nil {
+			report.DNSNote = r.dnsNote(report.Lookups)
+		}
+		events.emit(DNSDone{Note: report.DNSNote})
 	}()
 	go func() {
 		defer wg.Done()
-		r.traceTarget(ctx, &report)
+		r.traceTarget(ctx, &report, events)
 	}()
 	wg.Wait()
 
 	if err := ctx.Err(); err != nil {
 		return report, err
 	}
-	report.DNSNote = r.dnsNote(report.Lookups)
 	report.Diagnosis = diagnostic.Diagnose(report.Lookups, report.Hops)
 	return report, nil
 }
@@ -128,7 +139,7 @@ func (r *Runner) dnsBudget() time.Duration {
 // The cost is a few milliseconds of queueing: on the development network the
 // router's median read 11–14ms, against 5–6ms with one lookup at a time, and
 // public resolvers 1–3ms higher. That is far below the diagnostic thresholds.
-func (r *Runner) lookupAll(ctx context.Context) []diagnostic.HostLookup {
+func (r *Runner) lookupAll(ctx context.Context, events *emitter) []diagnostic.HostLookup {
 	ctx, cancel := context.WithTimeout(ctx, r.dnsBudget())
 	defer cancel()
 
@@ -138,10 +149,13 @@ func (r *Runner) lookupAll(ctx context.Context) []diagnostic.HostLookup {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			lookups[i] = diagnostic.HostLookup{
-				Host:    host,
-				Results: r.Lookup(ctx, host, Resolvers, dns.Options{}),
+			// One resolver at a time, so each result is reported as it arrives.
+			results := make([]dns.Result, len(Resolvers))
+			for j, resolver := range Resolvers {
+				results[j] = r.Lookup(ctx, host, []string{resolver}, dns.Options{})[0]
+				events.emit(LookupDone{Host: host, Result: results[j]})
 			}
+			lookups[i] = diagnostic.HostLookup{Host: host, Results: results}
 		}()
 	}
 	wg.Wait()
@@ -164,7 +178,10 @@ func (r *Runner) dnsNote(lookups []diagnostic.HostLookup) string {
 	return fmt.Sprintf("DNS measurement stopped at its %v time limit: %d of %d lookups were not measured.", r.dnsBudget(), unmeasured, total)
 }
 
-func (r *Runner) traceTarget(ctx context.Context, report *Report) {
+func (r *Runner) traceTarget(ctx context.Context, report *Report, events *emitter) {
+	// Deferred so that every way out reports the end of the trace.
+	defer func() { events.emit(TraceDone{Stop: report.TraceStop, Note: report.TraceNote}) }()
+
 	if !r.CanTraceroute() {
 		report.TraceNote = "Traceroute skipped: it needs raw ICMP sockets, which require root or, on Linux, CAP_NET_RAW " +
 			"(run with sudo, or grant it with setcap cap_net_raw+ep on the binary). The diagnosis uses DNS only."
@@ -173,12 +190,17 @@ func (r *Runner) traceTarget(ctx context.Context, report *Report) {
 
 	ip, err := r.ResolveTarget(ctx, report.Target)
 	if err != nil {
-		report.TraceNote = fmt.Sprintf("Traceroute skipped: could not find an IPv4 address for %q (%v). The diagnosis uses DNS only.", report.Target, err)
+		if ctx.Err() == nil {
+			report.TraceNote = fmt.Sprintf("Traceroute skipped: could not find an IPv4 address for %q (%v). The diagnosis uses DNS only.", report.Target, err)
+		}
 		return
 	}
 	report.TargetIP = ip
+	events.emit(TargetResolved{IP: ip})
 
-	res, err := r.Trace(ctx, ip.String(), traceroute.Options{})
+	res, err := r.Trace(ctx, ip.String(), traceroute.Options{
+		OnHop: func(hop traceroute.Hop) { events.emit(HopDone{Hop: hop}) },
+	})
 	report.Hops = res.Hops
 	report.TraceStop = res.Stop
 	switch {
