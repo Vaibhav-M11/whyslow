@@ -1,5 +1,6 @@
-// Package dns times lookups against the system resolver and a set of
-// public resolvers (1.1.1.1, 8.8.8.8) to flag DNS as a bottleneck.
+// Package dns times lookups through the OS, against its configured DNS
+// servers, and against public resolvers (1.1.1.1, 8.8.8.8) to flag DNS as a
+// bottleneck.
 package dns
 
 import (
@@ -9,9 +10,24 @@ import (
 	"time"
 )
 
-// SystemResolver is a sentinel resolver address meaning "use the OS's
-// configured default resolver" rather than dialing a specific server.
-const SystemResolver = ""
+// Sentinel resolver addresses for the machine's own DNS setup.
+const (
+	// SystemResolver looks names up through the OS, as most applications do.
+	// The OS may answer from its cache, as Windows does for repeat lookups,
+	// so these timings show how fast a repeat lookup is and are not
+	// comparable with those of other resolvers.
+	SystemResolver = ""
+
+	// ConfiguredResolver sends queries from Go to the DNS servers the OS is
+	// configured with. This bypasses the Windows DNS Client cache, making it
+	// the one to compare with public resolvers. It also skips any Windows
+	// name resolution policy, such as VPN-specific rules.
+	//
+	// A local caching server, such as systemd-resolved on Linux, still
+	// answers from its cache. If the first configured server is silent, a
+	// sample can time out before Go tries the next one.
+	ConfiguredResolver = "configured"
+)
 
 // Well-known public resolvers, as "host:port" addresses suitable for
 // Lookup.
@@ -53,8 +69,8 @@ type Result struct {
 }
 
 // Lookup resolves host against each of the given resolver addresses,
-// sampling each one several times in sequence. A resolver address is either
-// SystemResolver (the OS default) or a "host:port" address such as
+// sampling each one several times in sequence. A resolver address is
+// SystemResolver, ConfiguredResolver, or a "host:port" address such as
 // Cloudflare or Google. Results are returned in the same order as
 // resolvers.
 func Lookup(ctx context.Context, host string, resolvers []string, opts Options) []Result {
@@ -73,17 +89,7 @@ func lookupOne(ctx context.Context, host, resolverAddr string, opts Options) Res
 		opts.Timeout = DefaultTimeout
 	}
 
-	resolver := &net.Resolver{}
-	if resolverAddr != SystemResolver {
-		resolver.PreferGo = true
-		// Only the server is overridden. Passing network through keeps the
-		// standard behavior: UDP first, TCP if the answer is truncated.
-		resolver.Dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, network, resolverAddr)
-		}
-	}
-
+	resolver := newResolver(resolverAddr)
 	result := Result{Resolver: resolverAddr}
 	var succeeded []time.Duration
 	for range opts.Samples {
@@ -107,6 +113,24 @@ func lookupOne(ctx context.Context, host, resolverAddr string, opts Options) Res
 		result.Err = nil
 	}
 	return result
+}
+
+func newResolver(resolverAddr string) *net.Resolver {
+	switch resolverAddr {
+	case SystemResolver:
+		return &net.Resolver{}
+	case ConfiguredResolver:
+		return &net.Resolver{PreferGo: true}
+	}
+	return &net.Resolver{
+		PreferGo: true,
+		// Only the server is overridden. Passing network through keeps the
+		// standard behavior: UDP first, TCP if the answer is truncated.
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, resolverAddr)
+		},
+	}
 }
 
 func takeSample(ctx context.Context, resolver *net.Resolver, host string, timeout time.Duration) Sample {

@@ -54,7 +54,7 @@ func openConn(address string) (packetConn, error) {
 
 // CanTraceroute reports whether this process can open the raw ICMP socket a
 // trace needs, which requires root or, on Linux, CAP_NET_RAW. It sends no
-// packets, so it cannot detect a firewall that drops replies.
+// packets, so it does not check that replies will arrive.
 func CanTraceroute() bool {
 	conn, err := openConn("0.0.0.0")
 	if err != nil {

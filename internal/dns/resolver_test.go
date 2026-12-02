@@ -230,6 +230,29 @@ func TestLookupKeepsResolverOrder(t *testing.T) {
 	}
 }
 
+func TestNewResolver(t *testing.T) {
+	cases := []struct {
+		name         string
+		resolverAddr string
+		preferGo     bool
+		customDial   bool
+	}{
+		{name: "system goes through the OS", resolverAddr: SystemResolver},
+		{name: "configured uses Go with the OS's servers", resolverAddr: ConfiguredResolver, preferGo: true},
+		{name: "address overrides the server", resolverAddr: Cloudflare, preferGo: true, customDial: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newResolver(tc.resolverAddr)
+			if r.PreferGo != tc.preferGo || (r.Dial != nil) != tc.customDial {
+				t.Errorf("PreferGo = %t, custom Dial = %t; want %t, %t",
+					r.PreferGo, r.Dial != nil, tc.preferGo, tc.customDial)
+			}
+		})
+	}
+}
+
 // These cases exercise real resolvers, or a local port with nothing on it.
 func TestLookupOne(t *testing.T) {
 	cases := []struct {
@@ -244,6 +267,12 @@ func TestLookupOne(t *testing.T) {
 			name:         "resolvable host via system default",
 			host:         "example.com",
 			resolverAddr: SystemResolver,
+			skipShort:    true,
+		},
+		{
+			name:         "resolvable host via configured servers",
+			host:         "example.com",
+			resolverAddr: ConfiguredResolver,
 			skipShort:    true,
 		},
 		{

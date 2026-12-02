@@ -4,15 +4,14 @@
 // The backend differs by platform:
 //
 //   - Windows uses the ICMP API (IcmpSendEcho in iphlpapi.dll), which needs
-//     no elevation or firewall changes.
+//     no elevation.
 //   - Linux and macOS use raw ICMP sockets, which need root or, on Linux,
 //     CAP_NET_RAW (setcap). Callers should check CanTraceroute and degrade
 //     gracefully (skip this panel, DNS-only results) — see
 //     internal/diagnostic.
 //
-// The split is deliberate. In testing on Windows, a raw socket received the
-// destination's echo reply but no intermediate "time exceeded" messages, even
-// when elevated.
+// The split is deliberate. In testing, raw ICMP sockets on Windows did not
+// deliver intermediate replies, so that platform uses the ICMP API instead.
 package traceroute
 
 import (
