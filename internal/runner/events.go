@@ -4,8 +4,8 @@ import (
 	"net"
 	"sync"
 
-	"whyslow/internal/dns"
-	"whyslow/internal/traceroute"
+	"github.com/Vaibhav-M11/whyslow/internal/dns"
+	"github.com/Vaibhav-M11/whyslow/internal/traceroute"
 )
 
 // Event is progress reported by Run while it measures. It is one of

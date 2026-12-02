@@ -9,10 +9,10 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"whyslow/internal/diagnostic"
-	"whyslow/internal/dns"
-	"whyslow/internal/present"
-	"whyslow/internal/traceroute"
+	"github.com/Vaibhav-M11/whyslow/internal/diagnostic"
+	"github.com/Vaibhav-M11/whyslow/internal/dns"
+	"github.com/Vaibhav-M11/whyslow/internal/present"
+	"github.com/Vaibhav-M11/whyslow/internal/traceroute"
 )
 
 var (

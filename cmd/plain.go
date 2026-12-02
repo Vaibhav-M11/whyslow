@@ -6,11 +6,11 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"whyslow/internal/diagnostic"
-	"whyslow/internal/dns"
-	"whyslow/internal/present"
-	"whyslow/internal/runner"
-	"whyslow/internal/traceroute"
+	"github.com/Vaibhav-M11/whyslow/internal/diagnostic"
+	"github.com/Vaibhav-M11/whyslow/internal/dns"
+	"github.com/Vaibhav-M11/whyslow/internal/present"
+	"github.com/Vaibhav-M11/whyslow/internal/runner"
+	"github.com/Vaibhav-M11/whyslow/internal/traceroute"
 )
 
 func writeReport(w io.Writer, r runner.Report) error {

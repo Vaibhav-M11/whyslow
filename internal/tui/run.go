@@ -8,7 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"whyslow/internal/runner"
+	"github.com/Vaibhav-M11/whyslow/internal/runner"
 )
 
 // ErrQuit reports that the user chose to leave before the run finished. It is

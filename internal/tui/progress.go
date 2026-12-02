@@ -4,9 +4,9 @@ import (
 	"net"
 	"time"
 
-	"whyslow/internal/dns"
-	"whyslow/internal/runner"
-	"whyslow/internal/traceroute"
+	"github.com/Vaibhav-M11/whyslow/internal/dns"
+	"github.com/Vaibhav-M11/whyslow/internal/runner"
+	"github.com/Vaibhav-M11/whyslow/internal/traceroute"
 )
 
 type lookupKey struct{ host, resolver string }

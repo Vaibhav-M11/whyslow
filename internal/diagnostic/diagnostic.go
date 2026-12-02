@@ -23,8 +23,8 @@ import (
 	"sort"
 	"time"
 
-	"whyslow/internal/dns"
-	"whyslow/internal/traceroute"
+	"github.com/Vaibhav-M11/whyslow/internal/dns"
+	"github.com/Vaibhav-M11/whyslow/internal/traceroute"
 )
 
 const (

@@ -11,9 +11,9 @@ import (
 	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
 
-	"whyslow/internal/runner"
-	"whyslow/internal/traceroute"
-	"whyslow/internal/tui"
+	"github.com/Vaibhav-M11/whyslow/internal/runner"
+	"github.com/Vaibhav-M11/whyslow/internal/traceroute"
+	"github.com/Vaibhav-M11/whyslow/internal/tui"
 )
 
 type runFunc func(ctx context.Context, target string, onEvent func(runner.Event)) (runner.Report, error)

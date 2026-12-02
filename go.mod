@@ -1,4 +1,4 @@
-module whyslow
+module github.com/Vaibhav-M11/whyslow
 
 go 1.26.0
 

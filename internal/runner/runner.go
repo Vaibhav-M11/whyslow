@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"whyslow/internal/diagnostic"
-	"whyslow/internal/dns"
-	"whyslow/internal/traceroute"
+	"github.com/Vaibhav-M11/whyslow/internal/diagnostic"
+	"github.com/Vaibhav-M11/whyslow/internal/dns"
+	"github.com/Vaibhav-M11/whyslow/internal/traceroute"
 )
 
 // DefaultTarget is traced when the user names none. It is an address rather

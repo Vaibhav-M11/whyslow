@@ -9,8 +9,8 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 
-	"whyslow/internal/dns"
-	"whyslow/internal/runner"
+	"github.com/Vaibhav-M11/whyslow/internal/dns"
+	"github.com/Vaibhav-M11/whyslow/internal/runner"
 )
 
 // eventMsg carries any of the runner's events into the program.
