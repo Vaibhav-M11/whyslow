@@ -12,6 +12,11 @@
 //
 // The split is deliberate. In testing, raw ICMP sockets on Windows did not
 // deliver intermediate replies, so that platform uses the ICMP API instead.
+//
+// A trace ends when the destination answers or when it reaches a limit in
+// Options: hop count, a run of silent hops, or a time budget. Result.Stop says
+// which, so that callers can explain a trace that ended early. Many
+// destinations filter ICMP, so ending early is common and is not an error.
 package traceroute
 
 import (
@@ -28,9 +33,11 @@ const NoReply = "*"
 
 // Defaults used for zero-valued Options fields.
 const (
-	DefaultMaxHops = 30
-	DefaultProbes  = 3
-	DefaultTimeout = 2 * time.Second
+	DefaultMaxHops       = 30
+	DefaultProbes        = 3
+	DefaultTimeout       = 2 * time.Second
+	DefaultMaxSilentHops = 8
+	DefaultBudget        = 30 * time.Second
 )
 
 const maxTTL = 255
@@ -80,6 +87,52 @@ type Options struct {
 	MaxHops int
 	Probes  int           // per hop
 	Timeout time.Duration // per probe
+	// MaxSilentHops is how many hops in a row may go unanswered before the
+	// trace gives up. Networks commonly filter ICMP at their edge, so silence
+	// that continues usually means nothing more will be learned.
+	MaxSilentHops int
+	// Budget limits the whole trace, whatever the other limits would allow.
+	Budget time.Duration
+}
+
+// StopReason says why a trace ended where it did.
+type StopReason int
+
+const (
+	// StopNone means the trace was cut short by an error, which Trace returns.
+	StopNone StopReason = iota
+	// StopDestination means the destination answered.
+	StopDestination
+	// StopUnreachable means a hop reported the destination unreachable.
+	StopUnreachable
+	// StopMaxHops means MaxHops was reached without the destination answering.
+	StopMaxHops
+	// StopSilence means MaxSilentHops hops in a row went unanswered.
+	StopSilence
+	// StopBudget means the time Budget ran out.
+	StopBudget
+)
+
+func (s StopReason) String() string {
+	switch s {
+	case StopDestination:
+		return "destination answered"
+	case StopUnreachable:
+		return "destination unreachable"
+	case StopMaxHops:
+		return "hop limit reached"
+	case StopSilence:
+		return "too many silent hops"
+	case StopBudget:
+		return "time budget used up"
+	}
+	return "interrupted"
+}
+
+// Result is the outcome of a trace.
+type Result struct {
+	Hops []Hop
+	Stop StopReason
 }
 
 // probeFunc sends a single probe. done reports that no further TTLs should be
@@ -87,30 +140,30 @@ type Options struct {
 type probeFunc func(ctx context.Context, ttl int, timeout time.Duration) (probe Probe, done bool, err error)
 
 // Trace probes each TTL several times, starting at 1, until the destination
-// answers, a hop reports it unreachable, or MaxHops is reached. A probe that
-// fails is recorded in its Err and the trace continues. If Trace itself
-// returns an error, the hops completed so far come with it.
+// answers or one of the limits in Options ends the trace. Result.Stop says
+// which. A probe that fails is recorded in its Err and the trace continues. If
+// Trace itself returns an error, the hops completed so far come with it.
 //
-// Silent probes each cost a full Timeout, so a destination that never answers
-// can take MaxHops × Probes × Timeout. On Windows, cancellation takes effect
-// only after the probe in flight returns, and Windows can stretch timeouts
-// shorter than about 500ms.
-func Trace(ctx context.Context, host string, opts Options) ([]Hop, error) {
+// Running out of Budget is not an error, and the hop in progress is left out.
+// So Trace takes at most Budget, plus on Windows up to about half a second:
+// cancellation and the budget take effect only after the probe in flight
+// returns, and Windows can stretch timeouts shorter than that.
+func Trace(ctx context.Context, host string, opts Options) (Result, error) {
 	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
 	if err != nil {
-		return nil, fmt.Errorf("resolve %q: %w", host, err)
+		return Result{}, fmt.Errorf("resolve %q: %w", host, err)
 	}
 
 	probe, closeProber, err := newProber(ctx, ips[0].To4())
 	if err != nil {
-		return nil, err
+		return Result{}, err
 	}
 	defer closeProber()
 
 	return run(ctx, probe, opts)
 }
 
-func run(ctx context.Context, probe probeFunc, opts Options) ([]Hop, error) {
+func run(ctx context.Context, probe probeFunc, opts Options) (Result, error) {
 	if opts.MaxHops <= 0 {
 		opts.MaxHops = DefaultMaxHops
 	}
@@ -120,28 +173,60 @@ func run(ctx context.Context, probe probeFunc, opts Options) ([]Hop, error) {
 	if opts.Timeout <= 0 {
 		opts.Timeout = DefaultTimeout
 	}
+	if opts.MaxSilentHops <= 0 {
+		opts.MaxSilentHops = DefaultMaxSilentHops
+	}
+	if opts.Budget <= 0 {
+		opts.Budget = DefaultBudget
+	}
+
+	budgetCtx, cancel := context.WithTimeout(ctx, opts.Budget)
+	defer cancel()
+	// outOfTime reports an error that is the budget ending, not the caller.
+	outOfTime := func() bool { return ctx.Err() == nil && budgetCtx.Err() != nil }
 
 	var hops []Hop
+	silent := 0
 	for ttl := 1; ttl <= min(opts.MaxHops, maxTTL); ttl++ {
 		var probes []Probe
 		done := false
 		for range opts.Probes {
-			if err := ctx.Err(); err != nil {
-				return hops, err
+			if err := budgetCtx.Err(); err != nil {
+				if outOfTime() {
+					return Result{hops, StopBudget}, nil
+				}
+				return Result{hops, StopNone}, err
 			}
-			p, last, err := probe(ctx, ttl, opts.Timeout)
+			p, last, err := probe(budgetCtx, ttl, opts.Timeout)
 			if err != nil {
-				return hops, err
+				if outOfTime() {
+					return Result{hops, StopBudget}, nil
+				}
+				return Result{hops, StopNone}, err
 			}
 			probes = append(probes, p)
 			done = done || last
 		}
-		hops = append(hops, summarize(ttl, probes))
+
+		hop := summarize(ttl, probes)
+		hops = append(hops, hop)
 		if done {
-			break
+			if errors.Is(hop.Err, ErrUnreachable) {
+				return Result{hops, StopUnreachable}, nil
+			}
+			return Result{hops, StopDestination}, nil
+		}
+
+		if hop.Address == NoReply {
+			silent++
+		} else {
+			silent = 0
+		}
+		if silent >= opts.MaxSilentHops {
+			return Result{hops, StopSilence}, nil
 		}
 	}
-	return hops, nil
+	return Result{hops, StopMaxHops}, nil
 }
 
 func summarize(ttl int, probes []Probe) Hop {

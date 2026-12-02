@@ -98,11 +98,11 @@ func TestAPIProber(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			probe := apiProber(scripted(tc.results...), testDst)
-			hops, err := run(context.Background(), probe, Options{MaxHops: tc.maxHops, Probes: 1})
+			res, err := run(context.Background(), probe, Options{MaxHops: tc.maxHops, Probes: 1})
 			if err != nil {
 				t.Fatalf("run: %v", err)
 			}
-			assertHops(t, hops, tc.want)
+			assertHops(t, res.Hops, tc.want)
 		})
 	}
 }
@@ -162,9 +162,9 @@ func TestTraceLoopback(t *testing.T) {
 	if !CanTraceroute() {
 		t.Fatal("CanTraceroute() = false, want true on Windows")
 	}
-	hops, err := Trace(context.Background(), "127.0.0.1", Options{})
+	res, err := Trace(context.Background(), "127.0.0.1", Options{})
 	if err != nil {
 		t.Fatalf("Trace: %v", err)
 	}
-	assertHops(t, hops, []Hop{{TTL: 1, Address: "127.0.0.1", Final: true}})
+	assertHops(t, res.Hops, []Hop{{TTL: 1, Address: "127.0.0.1", Final: true}})
 }

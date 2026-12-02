@@ -66,6 +66,10 @@ type Result struct {
 	// Err is the last failure if no sample succeeded, and nil otherwise.
 	// Check Samples for partial failures.
 	Err error
+	// Unmeasured means the context ended before any sample finished, so there
+	// is nothing to report, not even a failure. A sample cut off by the
+	// context is discarded rather than counted as a failed lookup.
+	Unmeasured bool
 }
 
 // Lookup resolves host against each of the given resolver addresses,
@@ -93,7 +97,13 @@ func lookupOne(ctx context.Context, host, resolverAddr string, opts Options) Res
 	result := Result{Resolver: resolverAddr}
 	var succeeded []time.Duration
 	for range opts.Samples {
+		if ctx.Err() != nil {
+			break
+		}
 		s := takeSample(ctx, resolver, host, opts.Timeout)
+		if s.Err != nil && ctx.Err() != nil {
+			break // cut off by the context, not a failure of the resolver
+		}
 		result.Samples = append(result.Samples, s)
 		if s.Err != nil {
 			result.Err = s.Err
@@ -103,11 +113,9 @@ func lookupOne(ctx context.Context, host, resolverAddr string, opts Options) Res
 			}
 			succeeded = append(succeeded, s.Duration)
 		}
-		if ctx.Err() != nil {
-			break
-		}
 	}
 
+	result.Unmeasured = len(result.Samples) == 0
 	if len(succeeded) > 0 {
 		result.Duration = median(succeeded)
 		result.Err = nil

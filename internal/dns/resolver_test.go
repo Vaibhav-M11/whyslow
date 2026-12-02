@@ -197,9 +197,49 @@ func TestCancelledContextStopsSampling(t *testing.T) {
 
 	r := lookupOne(ctx, fakeHost, Cloudflare, Options{})
 
-	if r.Err == nil || len(r.Samples) != 1 {
-		t.Errorf("got Err %v with %d samples, want an error after 1", r.Err, len(r.Samples))
+	if !r.Unmeasured || r.Err != nil || len(r.Samples) != 0 {
+		t.Errorf("got %+v, want unmeasured with no error and no samples", r)
 	}
+}
+
+func TestContextEndingMidLookup(t *testing.T) {
+	t.Run("a sample cut off by the context is not a failure", func(t *testing.T) {
+		server := startFakeDNS(t, &fakeDNS{drop: func(int64) bool { return true }})
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+
+		r := lookupOne(ctx, fakeHost, server.addr, Options{})
+
+		if !r.Unmeasured || r.Err != nil || len(r.Samples) != 0 {
+			t.Errorf("got %+v, want unmeasured: no sample finished before the context ended", r)
+		}
+	})
+
+	t.Run("an earlier real timeout still counts as a failure", func(t *testing.T) {
+		server := startFakeDNS(t, &fakeDNS{drop: func(int64) bool { return true }})
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+
+		r := lookupOne(ctx, fakeHost, server.addr, Options{Timeout: 100 * time.Millisecond})
+
+		if r.Unmeasured || r.Err == nil || len(r.Samples) != 2 {
+			t.Errorf("got %+v, want a measured failure from the 2 samples that timed out on their own", r)
+		}
+	})
+
+	t.Run("an earlier success is kept", func(t *testing.T) {
+		// The first sample sends an A and an AAAA query and gets both answered.
+		server := startFakeDNS(t, &fakeDNS{drop: func(n int64) bool { return n > 2 }})
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+
+		r := lookupOne(ctx, fakeHost, server.addr, Options{})
+
+		assertResolved(t, r)
+		if r.Unmeasured || len(r.Samples) != 1 {
+			t.Errorf("got %+v, want the 1 finished sample kept", r)
+		}
+	})
 }
 
 func TestMedian(t *testing.T) {

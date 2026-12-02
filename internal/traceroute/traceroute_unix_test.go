@@ -149,11 +149,11 @@ func TestRawProber(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			conn := &fakeConn{replies: tc.replies, writeErr: tc.writeErr}
-			hops, err := run(context.Background(), rawProber(conn, testDst, testID), Options{MaxHops: tc.maxHops, Probes: 1})
+			res, err := run(context.Background(), rawProber(conn, testDst, testID), Options{MaxHops: tc.maxHops, Probes: 1})
 			if err != nil {
 				t.Fatalf("run: %v", err)
 			}
-			assertHops(t, hops, tc.want)
+			assertHops(t, res.Hops, tc.want)
 		})
 	}
 }
@@ -165,11 +165,11 @@ func TestRawProberIgnoresLateReplies(t *testing.T) {
 		1: {reply(t, testDst.String(), testID, 1)},
 	}}
 
-	hops, err := run(context.Background(), rawProber(conn, testDst, testID), Options{MaxHops: 1, Probes: 3})
+	res, err := run(context.Background(), rawProber(conn, testDst, testID), Options{MaxHops: 1, Probes: 3})
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	for i, p := range hops[0].Probes {
+	for i, p := range res.Hops[0].Probes {
 		if answered := p.Address != NoReply; answered != (i == 0) {
 			t.Errorf("probe %d: answered = %t", i+1, answered)
 		}

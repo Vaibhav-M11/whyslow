@@ -205,3 +205,51 @@ func TestSkipNoteComesBeforeTheDNSTable(t *testing.T) {
 		t.Errorf("the skip note (at %d) should come before the DNS table (at %d):\n%s", note, table, out.String())
 	}
 }
+
+func TestWhyTheTraceEndedIsShownWithTheRoute(t *testing.T) {
+	report := healthyReport()
+	report.Hops = report.Hops[:2]
+	report.TraceStop = traceroute.StopSilence
+	report.TraceNote = "Traceroute stopped after 8 hops in a row without an answer."
+	report.Diagnosis = diagnostic.Diagnose(report.Lookups, report.Hops)
+	var out bytes.Buffer
+	if err := writeReport(&out, report); err != nil {
+		t.Fatal(err)
+	}
+
+	text := out.String()
+	route, note := strings.Index(text, "Route ("), strings.Index(text, "Traceroute stopped after 8 hops")
+	if route < 0 || note < route {
+		t.Errorf("the note should follow the route table (route at %d, note at %d):\n%s", route, note, text)
+	}
+	if strings.Contains(text, "No route was measured") {
+		t.Error("said no route was measured, although hops were recorded")
+	}
+}
+
+func TestUnmeasuredLookupsAreShownAsSuch(t *testing.T) {
+	report := healthyReport()
+	for i := 5; i < len(report.Lookups); i++ {
+		for j := range report.Lookups[i].Results {
+			report.Lookups[i].Results[j] = dns.Result{Resolver: report.Resolvers[j], Unmeasured: true}
+		}
+	}
+	report.DNSNote = "DNS measurement stopped at its 30s time limit: 9 of 24 lookups were not measured."
+	report.Diagnosis = diagnostic.Diagnose(report.Lookups, report.Hops)
+	var out bytes.Buffer
+	if err := writeReport(&out, report); err != nil {
+		t.Fatal(err)
+	}
+
+	text := out.String()
+	if got := strings.Count(text, "not measured"); got < len(dns.BenchmarkHosts[5:])*len(report.Resolvers) {
+		t.Errorf("%d unmeasured cells shown, want one per unmeasured lookup:\n%s", got, text)
+	}
+	if strings.Contains(text, "failed") {
+		t.Errorf("an unmeasured lookup was shown as failed:\n%s", text)
+	}
+	table, note, route := strings.Index(text, "hostname"), strings.Index(text, "30s time limit"), strings.Index(text, "Route (")
+	if table < 0 || note < table || note > route {
+		t.Errorf("the budget note should sit between the DNS table and the route (table %d, note %d, route %d)", table, note, route)
+	}
+}

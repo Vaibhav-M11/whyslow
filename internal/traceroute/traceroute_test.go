@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"slices"
 	"testing"
 	"time"
 )
@@ -98,10 +99,11 @@ func TestRunSamplesEachHop(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			hops, err := run(context.Background(), sequence(tc.probes...), Options{MaxHops: 1})
+			res, err := run(context.Background(), sequence(tc.probes...), Options{MaxHops: 1})
 			if err != nil {
 				t.Fatalf("run: %v", err)
 			}
+			hops := res.Hops
 			tc.want.TTL = 1
 			assertHops(t, hops, []Hop{tc.want})
 			if hops[0].RTT != tc.want.RTT {
@@ -121,9 +123,12 @@ func TestRunStopsAfterFinishingFinalHop(t *testing.T) {
 		return Probe{Address: "dst", Final: ttl == 2}, ttl == 2, nil
 	}
 
-	hops, err := run(context.Background(), probe, Options{Probes: 4})
-	if err != nil || len(hops) != 2 || calls != 8 {
-		t.Errorf("got %d hops from %d probes, err %v; want 2 hops from 8", len(hops), calls, err)
+	res, err := run(context.Background(), probe, Options{Probes: 4})
+	if err != nil || len(res.Hops) != 2 || calls != 8 {
+		t.Errorf("got %d hops from %d probes, err %v; want 2 hops from 8", len(res.Hops), calls, err)
+	}
+	if res.Stop != StopDestination {
+		t.Errorf("Stop = %v, want %v", res.Stop, StopDestination)
 	}
 }
 
@@ -136,9 +141,10 @@ func TestRunHopLimit(t *testing.T) {
 		{maxHops: 1000, want: maxTTL},
 	}
 	for _, tc := range cases {
-		hops, err := run(context.Background(), silentProbe, Options{MaxHops: tc.maxHops})
-		if err != nil || len(hops) != tc.want {
-			t.Errorf("MaxHops %d: got %d hops, err %v; want %d", tc.maxHops, len(hops), err, tc.want)
+		res, err := run(context.Background(), silentProbe, Options{MaxHops: tc.maxHops, MaxSilentHops: 1000})
+		if err != nil || len(res.Hops) != tc.want || res.Stop != StopMaxHops {
+			t.Errorf("MaxHops %d: got %d hops, stop %v, err %v; want %d hops, stop %v",
+				tc.maxHops, len(res.Hops), res.Stop, err, tc.want, StopMaxHops)
 		}
 	}
 }
@@ -154,11 +160,191 @@ func TestRunCancelledReturnsPartialHops(t *testing.T) {
 		return silentProbe(ctx, ttl, timeout)
 	}
 
-	hops, err := run(ctx, probe, Options{})
+	res, err := run(ctx, probe, Options{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
-	assertHops(t, hops, []Hop{{TTL: 1, Address: NoReply}})
+	assertHops(t, res.Hops, []Hop{{TTL: 1, Address: NoReply}})
+	if res.Stop != StopNone {
+		t.Errorf("Stop = %v, want %v for a cancelled trace", res.Stop, StopNone)
+	}
+}
+
+// answersThen returns a probe that is silent except at the listed TTLs, where
+// the router answers, and at finalTTL, where the destination does (0 for never).
+func answersThen(finalTTL int, answered ...int) probeFunc {
+	return func(_ context.Context, ttl int, _ time.Duration) (Probe, bool, error) {
+		if ttl == finalTTL {
+			return Probe{Address: "dst", Final: true}, true, nil
+		}
+		if slices.Contains(answered, ttl) {
+			return Probe{Address: "198.51.100.1"}, false, nil
+		}
+		return Probe{Address: NoReply}, false, nil
+	}
+}
+
+func TestRunStopsAfterSilentHops(t *testing.T) {
+	cases := []struct {
+		name     string
+		probe    probeFunc
+		opts     Options
+		wantHops int
+		wantStop StopReason
+	}{
+		{
+			name:     "never answers, default limit",
+			probe:    silentProbe,
+			wantHops: DefaultMaxSilentHops,
+			wantStop: StopSilence,
+		},
+		{
+			name:     "never answers, chosen limit",
+			probe:    silentProbe,
+			opts:     Options{MaxSilentHops: 3},
+			wantHops: 3,
+			wantStop: StopSilence,
+		},
+		{
+			name:     "answers then goes quiet",
+			probe:    answersThen(0, 1, 2, 3),
+			opts:     Options{MaxSilentHops: 4},
+			wantHops: 3 + 4,
+			wantStop: StopSilence,
+		},
+		{
+			name:     "an answer resets the count",
+			probe:    answersThen(20, 4, 8, 12, 16),
+			opts:     Options{MaxSilentHops: 4},
+			wantHops: 20,
+			wantStop: StopDestination,
+		},
+		{
+			name:     "one short of the limit is not enough",
+			probe:    answersThen(7, 1),
+			opts:     Options{MaxSilentHops: 6},
+			wantHops: 7,
+			wantStop: StopDestination,
+		},
+		{
+			name:     "the limit is reached just before the destination",
+			probe:    answersThen(8, 1),
+			opts:     Options{MaxSilentHops: 6},
+			wantHops: 7,
+			wantStop: StopSilence,
+		},
+		{
+			name: "hops whose probes all failed count as silent",
+			probe: func(context.Context, int, time.Duration) (Probe, bool, error) {
+				return Probe{Address: NoReply, Err: ErrProbeFailed}, false, nil
+			},
+			opts:     Options{MaxSilentHops: 2},
+			wantHops: 2,
+			wantStop: StopSilence,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := run(context.Background(), tc.probe, tc.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Hops) != tc.wantHops || res.Stop != tc.wantStop {
+				t.Errorf("got %d hops, stop %v; want %d hops, stop %v", len(res.Hops), res.Stop, tc.wantHops, tc.wantStop)
+			}
+		})
+	}
+}
+
+func TestRunBudget(t *testing.T) {
+	// Hops 1 and 2 answer at once; every probe after that blocks until its
+	// context ends, as a probe waiting for a reply that never comes would.
+	probe := func(ctx context.Context, ttl int, timeout time.Duration) (Probe, bool, error) {
+		if ttl <= 2 {
+			return Probe{Address: "198.51.100.1"}, false, nil
+		}
+		<-ctx.Done()
+		return Probe{}, false, ctx.Err()
+	}
+
+	start := time.Now()
+	res, err := run(context.Background(), probe, Options{Budget: 100 * time.Millisecond, Timeout: time.Minute})
+	took := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("err = %v, want none: running out of budget is not an error", err)
+	}
+	if res.Stop != StopBudget {
+		t.Errorf("Stop = %v, want %v", res.Stop, StopBudget)
+	}
+	if len(res.Hops) != 2 {
+		t.Errorf("got %d hops, want the 2 completed ones", len(res.Hops))
+	}
+	if took > 2*time.Second {
+		t.Errorf("took %v, want about the 100ms budget", took)
+	}
+}
+
+func TestRunBudgetBeatsPerProbeTimeouts(t *testing.T) {
+	// Silent probes that each take their full timeout: 3 probes of 40ms per
+	// hop, with plenty of hops, would last far longer than the 150ms budget.
+	probe := func(ctx context.Context, ttl int, timeout time.Duration) (Probe, bool, error) {
+		select {
+		case <-time.After(timeout):
+			return Probe{Address: NoReply}, false, nil
+		case <-ctx.Done():
+			return Probe{}, false, ctx.Err()
+		}
+	}
+
+	start := time.Now()
+	res, err := run(context.Background(), probe, Options{Budget: 150 * time.Millisecond, Timeout: 40 * time.Millisecond, MaxSilentHops: 1000})
+
+	if err != nil || res.Stop != StopBudget {
+		t.Fatalf("stop = %v, err = %v; want %v", res.Stop, err, StopBudget)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("took %v, want about 150ms", took)
+	}
+}
+
+func TestRunCancelledIsNotABudgetStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	probe := func(ctx context.Context, _ int, _ time.Duration) (Probe, bool, error) {
+		cancel()
+		<-ctx.Done()
+		return Probe{}, false, ctx.Err()
+	}
+
+	res, err := run(ctx, probe, Options{})
+	if !errors.Is(err, context.Canceled) || res.Stop != StopNone {
+		t.Errorf("stop = %v, err = %v; want an error and no stop reason", res.Stop, err)
+	}
+}
+
+func TestRunReportsUnreachable(t *testing.T) {
+	probe := func(context.Context, int, time.Duration) (Probe, bool, error) {
+		return Probe{Address: "198.51.100.1", Err: ErrUnreachable}, true, nil
+	}
+
+	res, err := run(context.Background(), probe, Options{})
+	if err != nil || res.Stop != StopUnreachable || len(res.Hops) != 1 {
+		t.Errorf("got %d hops, stop %v, err %v; want 1 hop, stop %v", len(res.Hops), res.Stop, err, StopUnreachable)
+	}
+}
+
+func TestStopReasonStrings(t *testing.T) {
+	seen := make(map[string]StopReason)
+	for _, s := range []StopReason{StopNone, StopDestination, StopUnreachable, StopMaxHops, StopSilence, StopBudget} {
+		if s.String() == "" {
+			t.Errorf("%d has no description", s)
+		}
+		if other, dup := seen[s.String()]; dup {
+			t.Errorf("%d and %d share the description %q", s, other, s.String())
+		}
+		seen[s.String()] = s
+	}
 }
 
 // Manual check of the real probe path, which depends on the network allowing
@@ -176,7 +362,9 @@ func TestTraceLive(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Second)
 	defer cancel()
 
-	hops, err := Trace(ctx, "8.8.8.8", Options{})
+	res, err := Trace(ctx, "8.8.8.8", Options{})
+	hops := res.Hops
+	t.Logf("stopped: %v", res.Stop)
 	for _, h := range hops {
 		var samples []string
 		for _, p := range h.Probes {

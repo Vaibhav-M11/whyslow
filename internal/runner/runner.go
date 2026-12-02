@@ -22,6 +22,11 @@ const DefaultTarget = "8.8.8.8"
 
 const resolveTimeout = 5 * time.Second
 
+// DefaultDNSBudget bounds the whole DNS benchmark. A dead DNS server needs
+// 15s to time out one hostname, so this leaves room for that plus slower
+// resolvers, while keeping the wait about as long as the trace's.
+const DefaultDNSBudget = 30 * time.Second
+
 // Resolvers are compared in every run, in the order of Report.Lookups
 // results. SystemResolver is left out because the diagnosis ignores it.
 var Resolvers = []string{dns.ConfiguredResolver, dns.Cloudflare, dns.Google}
@@ -33,10 +38,15 @@ type Report struct {
 
 	Resolvers []string
 	Lookups   []diagnostic.HostLookup
+	// DNSNote says when the benchmark ran out of time and some lookups were
+	// left unmeasured. It is empty otherwise.
+	DNSNote string
 
-	// Hops is empty if the trace was skipped. TraceNote then says why, or,
-	// if the trace stopped early, explains that instead.
+	// Hops is empty if the trace was skipped. TraceNote says why, or why the
+	// trace ended before the destination answered. It is empty when the
+	// destination answered. TraceStop is the machine-readable reason.
 	Hops      []traceroute.Hop
+	TraceStop traceroute.StopReason
 	TraceNote string
 
 	Diagnosis diagnostic.Diagnosis
@@ -44,10 +54,13 @@ type Report struct {
 
 // Runner holds the measurements it depends on, so tests can replace them.
 type Runner struct {
+	// DNSBudget bounds the DNS benchmark. Zero means DefaultDNSBudget.
+	DNSBudget time.Duration
+
 	Lookup        func(ctx context.Context, host string, resolvers []string, opts dns.Options) []dns.Result
 	CanTraceroute func() bool
 	ResolveTarget func(ctx context.Context, target string) (net.IP, error)
-	Trace         func(ctx context.Context, host string, opts traceroute.Options) ([]traceroute.Hop, error)
+	Trace         func(ctx context.Context, host string, opts traceroute.Options) (traceroute.Result, error)
 }
 
 // New returns a Runner that measures for real.
@@ -93,19 +106,62 @@ func (r *Runner) Run(ctx context.Context, target string) (Report, error) {
 	if err := ctx.Err(); err != nil {
 		return report, err
 	}
+	report.DNSNote = r.dnsNote(report.Lookups)
 	report.Diagnosis = diagnostic.Diagnose(report.Lookups, report.Hops)
 	return report, nil
 }
 
-func (r *Runner) lookupAll(ctx context.Context) []diagnostic.HostLookup {
-	lookups := make([]diagnostic.HostLookup, 0, len(dns.BenchmarkHosts))
-	for _, host := range dns.BenchmarkHosts {
-		lookups = append(lookups, diagnostic.HostLookup{
-			Host:    host,
-			Results: r.Lookup(ctx, host, Resolvers, dns.Options{}),
-		})
+func (r *Runner) dnsBudget() time.Duration {
+	if r.DNSBudget > 0 {
+		return r.DNSBudget
 	}
+	return DefaultDNSBudget
+}
+
+// lookupAll measures every benchmark hostname within the DNS budget. The
+// hostnames run side by side, so one dead resolver costs one hostname's
+// timeouts (15s), not the sum of all of them (2 minutes). One by one, the
+// budget ran out after 2 of 8 hostnames and the dead server went undiagnosed;
+// side by side, all 8 were measured and it was reported. Lookups the budget
+// cuts off come back Unmeasured.
+//
+// The cost is a few milliseconds of queueing: on the development network the
+// router's median read 11–14ms, against 5–6ms with one lookup at a time, and
+// public resolvers 1–3ms higher. That is far below the diagnostic thresholds.
+func (r *Runner) lookupAll(ctx context.Context) []diagnostic.HostLookup {
+	ctx, cancel := context.WithTimeout(ctx, r.dnsBudget())
+	defer cancel()
+
+	lookups := make([]diagnostic.HostLookup, len(dns.BenchmarkHosts))
+	var wg sync.WaitGroup
+	for i, host := range dns.BenchmarkHosts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lookups[i] = diagnostic.HostLookup{
+				Host:    host,
+				Results: r.Lookup(ctx, host, Resolvers, dns.Options{}),
+			}
+		}()
+	}
+	wg.Wait()
 	return lookups
+}
+
+func (r *Runner) dnsNote(lookups []diagnostic.HostLookup) string {
+	total, unmeasured := 0, 0
+	for _, l := range lookups {
+		for _, result := range l.Results {
+			total++
+			if result.Unmeasured {
+				unmeasured++
+			}
+		}
+	}
+	if unmeasured == 0 {
+		return ""
+	}
+	return fmt.Sprintf("DNS measurement stopped at its %v time limit: %d of %d lookups were not measured.", r.dnsBudget(), unmeasured, total)
 }
 
 func (r *Runner) traceTarget(ctx context.Context, report *Report) {
@@ -122,9 +178,31 @@ func (r *Runner) traceTarget(ctx context.Context, report *Report) {
 	}
 	report.TargetIP = ip
 
-	hops, err := r.Trace(ctx, ip.String(), traceroute.Options{})
-	report.Hops = hops
-	if err != nil && ctx.Err() == nil {
+	res, err := r.Trace(ctx, ip.String(), traceroute.Options{})
+	report.Hops = res.Hops
+	report.TraceStop = res.Stop
+	switch {
+	case err != nil && ctx.Err() == nil:
 		report.TraceNote = fmt.Sprintf("Traceroute stopped early: %v", err)
+	case err == nil:
+		report.TraceNote = stopNote(res.Stop)
 	}
+}
+
+// stopNote explains a trace that ended without the destination answering. It
+// quotes the default limits, which are the ones Run uses.
+func stopNote(stop traceroute.StopReason) string {
+	switch stop {
+	case traceroute.StopSilence:
+		return fmt.Sprintf("Traceroute stopped after %d hops in a row without an answer. "+
+			"Networks often filter ICMP at their edge, so the destination may be reachable but not measurable.",
+			traceroute.DefaultMaxSilentHops)
+	case traceroute.StopBudget:
+		return fmt.Sprintf("Traceroute stopped at its %v time limit.", traceroute.DefaultBudget)
+	case traceroute.StopMaxHops:
+		return fmt.Sprintf("Traceroute reached its %d-hop limit without an answer from the destination.", traceroute.DefaultMaxHops)
+	case traceroute.StopUnreachable:
+		return "A router reported the destination unreachable."
+	}
+	return ""
 }

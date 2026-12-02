@@ -3,8 +3,9 @@
 //
 // It has no I/O of its own: Diagnose takes results that the caller has
 // already collected. A missing measurement, such as a traceroute that could
-// not run for lack of privileges, is reported in Diagnosis.Gaps and never
-// treated as a pass.
+// not run for lack of privileges or DNS lookups that ran out of time, is
+// reported in Diagnosis.Gaps. It is never treated as a pass, and never as a
+// failure.
 //
 // The thresholds below are judgment calls. They are far from the values seen
 // on a healthy network (see docs/dns-timing.md), but they have not been tuned
@@ -131,14 +132,23 @@ func Diagnose(lookups []HostLookup, hops []traceroute.Hop) Diagnosis {
 	return d
 }
 
+// resolverStats counts one resolver's results across the benchmark hostnames.
+// Unmeasured results are counted apart from failures: a lookup that never got
+// to run says nothing about the resolver.
 type resolverStats struct {
-	hosts  int
-	slow   int // failed, or slower than slowLookup
-	failed int
+	total      int
+	unmeasured int
+	slow       int // failed, or slower than slowLookup; among the measured
+	failed     int // among the measured
 }
 
-func (s resolverStats) mostlySlow() bool { return 2*s.slow > s.hosts }
-func (s resolverStats) usable() bool     { return 2*s.failed < s.hosts }
+func (s resolverStats) measured() int { return s.total - s.unmeasured }
+
+// mostlyUnmeasured is true when over half the results are missing, which is
+// too many to judge the resolver by the rest.
+func (s resolverStats) mostlyUnmeasured() bool { return 2*s.unmeasured > s.total }
+func (s resolverStats) mostlySlow() bool       { return 2*s.slow > s.measured() }
+func (s resolverStats) usable() bool           { return 2*s.failed < s.measured() }
 
 func analyzeDNS(lookups []HostLookup) (finding *Finding, gaps []string) {
 	stats := make(map[string]*resolverStats)
@@ -152,8 +162,10 @@ func analyzeDNS(lookups []HostLookup) (finding *Finding, gaps []string) {
 				s = &resolverStats{}
 				stats[r.Resolver] = s
 			}
-			s.hosts++
+			s.total++
 			switch {
+			case r.Unmeasured:
+				s.unmeasured++
 			case r.Err != nil:
 				s.failed++
 				s.slow++
@@ -164,17 +176,23 @@ func analyzeDNS(lookups []HostLookup) (finding *Finding, gaps []string) {
 	}
 
 	configured := stats[dns.ConfiguredResolver]
-	if configured == nil || configured.hosts < minHosts {
+	switch {
+	case configured == nil || configured.total < minHosts:
 		return nil, []string{fmt.Sprintf("DNS was not checked: it needs results for at least %d benchmark hostnames from the configured DNS server.", minHosts)}
-	}
-	if !configured.mostlySlow() {
+	case configured.mostlyUnmeasured() || configured.measured() < minHosts:
+		return nil, []string{fmt.Sprintf("DNS was not checked: only %d of %d hostnames were measured through your DNS server before time ran out, too few to judge it.",
+			configured.measured(), configured.total)}
+	case !configured.mostlySlow():
 		return nil, nil
 	}
 
-	var fast, slow []string
+	var fast, slow, unknown []string
 	for resolver, s := range stats {
 		switch {
-		case resolver == dns.ConfiguredResolver || !s.usable():
+		case resolver == dns.ConfiguredResolver:
+		case s.mostlyUnmeasured():
+			unknown = append(unknown, resolver)
+		case !s.usable():
 		case s.mostlySlow():
 			slow = append(slow, resolver)
 		default:
@@ -192,12 +210,15 @@ func analyzeDNS(lookups []HostLookup) (finding *Finding, gaps []string) {
 				best = r
 			}
 		}
-		return &Finding{
-			Verdict: DNSBound,
-			Summary: fmt.Sprintf("Your DNS server is slow: lookups through it failed or took over %v for %d of %d benchmark hostnames, while %s did so for only %d of %d. Switching DNS server should help.",
-				slowLookup, configured.slow, configured.hosts,
-				resolverName(best), stats[best].slow, stats[best].hosts),
-		}, nil
+		summary := fmt.Sprintf("Your DNS server is slow: lookups through it failed or took over %v for %d of %d benchmark hostnames, while %s did so for only %d of %d. Switching DNS server should help.",
+			slowLookup, configured.slow, configured.measured(),
+			resolverName(best), stats[best].slow, stats[best].measured())
+		if configured.unmeasured > 0 {
+			summary += fmt.Sprintf(" (%d more hostnames were not measured.)", configured.unmeasured)
+		}
+		return &Finding{Verdict: DNSBound, Summary: summary}, nil
+	case len(unknown) > 0:
+		return nil, []string{"Your DNS server looks slow, but the public resolvers were not measured enough to compare it with."}
 	case len(slow) > 0:
 		return nil, []string{"DNS is slow through every resolver tried, which points at the network rather than the DNS server."}
 	}

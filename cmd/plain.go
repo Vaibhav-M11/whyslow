@@ -80,10 +80,16 @@ func writeDNS(w io.Writer, r runner.Report) {
 		fmt.Fprintln(tw, strings.Join(cells, "\t"))
 	}
 	tw.Flush()
+	if r.DNSNote != "" {
+		fmt.Fprintf(w, "  %s\n", r.DNSNote)
+	}
 	fmt.Fprintln(w)
 }
 
 func lookupCell(r dns.Result) string {
+	if r.Unmeasured {
+		return "not measured"
+	}
 	if r.Err != nil {
 		return "failed"
 	}

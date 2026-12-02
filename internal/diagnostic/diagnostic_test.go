@@ -408,3 +408,146 @@ func TestVerdictString(t *testing.T) {
 		t.Error("the zero Verdict should be Inconclusive")
 	}
 }
+
+func unmeasured(resolver string) dns.Result {
+	return dns.Result{Resolver: resolver, Unmeasured: true}
+}
+
+// partial gives the first n hostnames the given results and leaves the rest
+// unmeasured for every resolver in the list.
+func partial(n int, resolvers []string, measured func(i int, resolver string) dns.Result) []HostLookup {
+	return bench(func(i int) []dns.Result {
+		var r []dns.Result
+		for _, resolver := range resolvers {
+			if i < n {
+				r = append(r, measured(i, resolver))
+			} else {
+				r = append(r, unmeasured(resolver))
+			}
+		}
+		return r
+	})
+}
+
+func TestUnmeasuredDNS(t *testing.T) {
+	both := []string{dns.ConfiguredResolver, dns.Cloudflare}
+	timing := func(configured, public time.Duration) func(int, string) dns.Result {
+		return func(_ int, resolver string) dns.Result {
+			if resolver == dns.ConfiguredResolver {
+				return res(resolver, configured)
+			}
+			return res(resolver, public)
+		}
+	}
+
+	cases := []struct {
+		name    string
+		lookups []HostLookup
+		want    Verdict
+		summary string
+		gap     string
+	}{
+		{
+			name:    "measured half, all slow: judged on the half that was measured",
+			lookups: partial(4, both, timing(200*ms, 15*ms)),
+			want:    DNSBound,
+			summary: "for 4 of 4 benchmark hostnames",
+		},
+		{
+			name:    "the finding says how many were not measured",
+			lookups: partial(4, both, timing(200*ms, 15*ms)),
+			want:    DNSBound,
+			summary: "4 more hostnames were not measured",
+		},
+		{
+			name:    "over half unmeasured and slow: not enough to call it",
+			lookups: partial(3, both, timing(200*ms, 15*ms)),
+			want:    Inconclusive,
+			gap:     "only 3 of 8 hostnames were measured",
+		},
+		{
+			name:    "over half unmeasured and fast: not enough to call it healthy",
+			lookups: partial(3, both, timing(5*ms, 15*ms)),
+			want:    Inconclusive,
+			gap:     "only 3 of 8 hostnames were measured",
+		},
+		{
+			name:    "measured and fine, the rest unmeasured: healthy",
+			lookups: partial(5, both, timing(5*ms, 15*ms)),
+			want:    Healthy,
+		},
+		{
+			name: "unmeasured is not a failure",
+			// 1 of 4 measured is slow. If the 4 unmeasured counted as slow,
+			// 5 of 8 would be, and this would read as DNS-bound.
+			lookups: partial(4, both, func(i int, resolver string) dns.Result {
+				if resolver == dns.ConfiguredResolver && i == 0 {
+					return res(resolver, 200*ms)
+				}
+				return res(resolver, 5*ms)
+			}),
+			want: Healthy,
+		},
+		{
+			name:    "the configured server measured too little to judge",
+			lookups: partial(2, both, timing(200*ms, 15*ms))[:3],
+			want:    Inconclusive,
+			gap:     "only 2 of 3 hostnames were measured",
+		},
+		{
+			name: "public resolvers mostly unmeasured: no comparison",
+			lookups: bench(func(i int) []dns.Result {
+				pub := unmeasured(dns.Cloudflare)
+				if i < 2 {
+					pub = res(dns.Cloudflare, 15*ms)
+				}
+				return []dns.Result{res(dns.ConfiguredResolver, 200*ms), pub}
+			}),
+			want: Inconclusive,
+			gap:  "not measured enough to compare",
+		},
+		{
+			name: "a public resolver measured on most hostnames is still a comparison",
+			lookups: bench(func(i int) []dns.Result {
+				pub := res(dns.Cloudflare, 15*ms)
+				if i < 3 {
+					pub = unmeasured(dns.Cloudflare)
+				}
+				return []dns.Result{res(dns.ConfiguredResolver, 200*ms), pub}
+			}),
+			want:    DNSBound,
+			summary: "Cloudflare (1.1.1.1) did so for only 0 of 5",
+		},
+		{
+			name: "public resolvers unmeasured do not matter if the configured one is fine",
+			lookups: bench(func(int) []dns.Result {
+				return []dns.Result{res(dns.ConfiguredResolver, 5*ms), unmeasured(dns.Cloudflare), unmeasured(dns.Google)}
+			}),
+			want: Healthy,
+		},
+		{
+			name: "a failure measured before the time ran out still counts",
+			lookups: bench(func(i int) []dns.Result {
+				if i < 5 {
+					return []dns.Result{failed(dns.ConfiguredResolver), res(dns.Cloudflare, 15*ms)}
+				}
+				return []dns.Result{unmeasured(dns.ConfiguredResolver), res(dns.Cloudflare, 15*ms)}
+			}),
+			want:    DNSBound,
+			summary: "for 5 of 5",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Diagnose(tc.lookups, healthyTrace)
+			assertVerdict(t, got, tc.want)
+			if tc.summary != "" && (len(got.Findings) == 0 || !strings.Contains(got.Findings[0].Summary, tc.summary)) {
+				t.Errorf("findings = %+v, want a summary containing %q", got.Findings, tc.summary)
+			}
+			if tc.gap != "" && !hasGap(got, tc.gap) {
+				t.Errorf("gaps = %q, want one containing %q", got.Gaps, tc.gap)
+			}
+		})
+	}
+}
