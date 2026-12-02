@@ -8,13 +8,26 @@ import (
 	"os"
 	"os/signal"
 
+	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
 
 	"whyslow/internal/runner"
 	"whyslow/internal/traceroute"
+	"whyslow/internal/tui"
 )
 
 type runFunc func(ctx context.Context, target string, onEvent func(runner.Event)) (runner.Report, error)
+
+// Replaced in tests, which have no terminal.
+var (
+	isTerminal = func(w io.Writer) bool {
+		f, ok := w.(*os.File)
+		return ok && term.IsTerminal(f.Fd())
+	}
+	interactiveView = func(ctx context.Context, target string, run runFunc) (runner.Report, error) {
+		return tui.Run(ctx, target, tui.RunFunc(run))
+	}
+)
 
 func newRootCmd(run runFunc) *cobra.Command {
 	cmd := &cobra.Command{
@@ -26,7 +39,9 @@ func newRootCmd(run runFunc) *cobra.Command {
 			"It times lookups of a fixed set of hostnames through your DNS server and two\n" +
 			"public resolvers, and traces the route to the target (default " + runner.DefaultTarget + "),\n" +
 			"both at the same time. On Linux and macOS the trace needs root or CAP_NET_RAW;\n" +
-			"without it whyslow skips the trace and says so, and diagnoses from DNS alone.",
+			"without it whyslow skips the trace and says so, and diagnoses from DNS alone.\n\n" +
+			"In a terminal the run is shown live, and the report is printed when you quit.\n" +
+			"If the output is piped or redirected, only the report is printed.",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true
@@ -35,8 +50,20 @@ func newRootCmd(run runFunc) *cobra.Command {
 				target = args[0]
 			}
 
-			fmt.Fprintf(cmd.ErrOrStderr(), "Measuring DNS and tracing the route to %s...\n", target)
-			report, err := run(cmd.Context(), target, printProgress(cmd.Context(), cmd.ErrOrStderr()))
+			plain, err := cmd.Flags().GetBool("plain")
+			if err != nil {
+				return err
+			}
+			var report runner.Report
+			if !plain && isTerminal(cmd.OutOrStdout()) {
+				report, err = interactiveView(cmd.Context(), target, run)
+			} else {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Measuring DNS and tracing the route to %s...\n", target)
+				report, err = run(cmd.Context(), target, printProgress(cmd.Context(), cmd.ErrOrStderr()))
+			}
+			if errors.Is(err, tui.ErrQuit) {
+				return nil // leaving the view is a choice, not a failure
+			}
 			if errors.Is(err, context.Canceled) {
 				return errors.New("interrupted")
 			}
@@ -46,8 +73,7 @@ func newRootCmd(run runFunc) *cobra.Command {
 			return writeReport(cmd.OutOrStdout(), report)
 		},
 	}
-	// Until the interactive view exists, both modes print the same text.
-	cmd.Flags().Bool("plain", false, "print plain text instead of the interactive view (currently the only output)")
+	cmd.Flags().Bool("plain", false, "print plain text instead of the interactive view")
 	return cmd
 }
 

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"whyslow/internal/dns"
 	"whyslow/internal/runner"
 	"whyslow/internal/traceroute"
+	"whyslow/internal/tui"
 )
 
 const ms = time.Millisecond
@@ -166,20 +169,6 @@ func TestTooManyArguments(t *testing.T) {
 	}
 }
 
-func TestFormatDuration(t *testing.T) {
-	for d, want := range map[time.Duration]string{
-		500 * time.Microsecond:   "0.5ms",
-		5800 * time.Microsecond:  "5.8ms",
-		10 * ms:                  "10ms",
-		14400 * time.Microsecond: "14ms",
-		602 * ms:                 "602ms",
-	} {
-		if got := formatDuration(d); got != want {
-			t.Errorf("formatDuration(%v) = %q, want %q", d, got, want)
-		}
-	}
-}
-
 func TestNoTrailingSpaces(t *testing.T) {
 	var out bytes.Buffer
 	if err := writeReport(&out, healthyReport()); err != nil {
@@ -301,5 +290,98 @@ func TestNoProgressAfterAnInterrupt(t *testing.T) {
 
 	if w.Len() != 0 {
 		t.Errorf("printed %q although the run was interrupted", w.String())
+	}
+}
+
+// fakeTerminal pretends stdout is a terminal and records use of the view.
+func fakeTerminal(t *testing.T, report runner.Report, viewErr error) (used *bool) {
+	t.Helper()
+	oldTerminal, oldView := isTerminal, interactiveView
+	t.Cleanup(func() { isTerminal, interactiveView = oldTerminal, oldView })
+	used = new(bool)
+	isTerminal = func(io.Writer) bool { return true }
+	interactiveView = func(context.Context, string, runFunc) (runner.Report, error) {
+		*used = true
+		return report, viewErr
+	}
+	return used
+}
+
+func healthyRun(context.Context, string, func(runner.Event)) (runner.Report, error) {
+	return healthyReport(), nil
+}
+
+func TestTerminalUsesTheViewThenPrintsTheReport(t *testing.T) {
+	used := fakeTerminal(t, healthyReport(), nil)
+
+	out, errOut, err := execute(t, healthyRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !*used {
+		t.Error("the interactive view was not used")
+	}
+	if !strings.HasPrefix(out, "whyslow: example.test") || !strings.Contains(out, "Verdict: healthy") {
+		t.Errorf("the plain report was not printed after the view:\n%s", out)
+	}
+	if errOut != "" {
+		t.Errorf("stderr = %q, want nothing in interactive mode", errOut)
+	}
+}
+
+func TestPlainFlagAndPipedOutputSkipTheView(t *testing.T) {
+	t.Run("--plain in a terminal", func(t *testing.T) {
+		used := fakeTerminal(t, healthyReport(), nil)
+		out, _, err := execute(t, healthyRun, "--plain")
+		if err != nil || *used || !strings.Contains(out, "Verdict: healthy") {
+			t.Errorf("view used = %t, err = %v, out:\n%s", *used, err, out)
+		}
+	})
+
+	t.Run("output is not a terminal", func(t *testing.T) {
+		used := fakeTerminal(t, healthyReport(), nil)
+		isTerminal = func(io.Writer) bool { return false }
+		out, errOut, err := execute(t, healthyRun)
+		if err != nil || *used || !strings.Contains(out, "Verdict: healthy") || !strings.Contains(errOut, "Measuring") {
+			t.Errorf("view used = %t, err = %v, stderr %q, out:\n%s", *used, err, errOut, out)
+		}
+	})
+}
+
+func TestQuittingTheViewEarlyPrintsNoReport(t *testing.T) {
+	fakeTerminal(t, runner.Report{}, context.Canceled)
+
+	out, _, err := execute(t, healthyRun)
+	if err == nil || err.Error() != "interrupted" {
+		t.Errorf("err = %v, want \"interrupted\"", err)
+	}
+	if strings.Contains(out, "Verdict") {
+		t.Errorf("a report was printed for an interrupted run:\n%s", out)
+	}
+}
+
+func TestRealTerminalCheckRejectsBuffersAndFiles(t *testing.T) {
+	if isTerminal(&bytes.Buffer{}) {
+		t.Error("a buffer is not a terminal")
+	}
+	f, err := os.Create(t.TempDir() + "/out.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if isTerminal(f) {
+		t.Error("a file is not a terminal")
+	}
+}
+
+func TestLeavingTheViewIsACleanExit(t *testing.T) {
+	fakeTerminal(t, runner.Report{}, tui.ErrQuit)
+
+	out, errOut, err := execute(t, healthyRun)
+	if err != nil {
+		t.Errorf("err = %v, want none: quitting is not a failure", err)
+	}
+	if out != "" || errOut != "" {
+		t.Errorf("stdout %q, stderr %q; want nothing at all", out, errOut)
 	}
 }

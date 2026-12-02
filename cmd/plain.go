@@ -1,15 +1,14 @@
 package cmd
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"text/tabwriter"
-	"time"
 
 	"whyslow/internal/diagnostic"
 	"whyslow/internal/dns"
+	"whyslow/internal/present"
 	"whyslow/internal/runner"
 	"whyslow/internal/traceroute"
 )
@@ -48,24 +47,12 @@ func writeVerdict(w io.Writer, r runner.Report) {
 	fmt.Fprintln(w)
 }
 
-func resolverLabel(address string) string {
-	switch address {
-	case dns.ConfiguredResolver:
-		return "your DNS"
-	case dns.Cloudflare:
-		return "Cloudflare"
-	case dns.Google:
-		return "Google"
-	}
-	return address
-}
-
 func writeDNS(w io.Writer, r runner.Report) {
 	fmt.Fprintf(w, "DNS lookup time (median of %d lookups)\n", dns.DefaultSamples)
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	header := []string{"  hostname"}
 	for _, resolver := range r.Resolvers {
-		header = append(header, resolverLabel(resolver))
+		header = append(header, present.Resolver(resolver))
 	}
 	fmt.Fprintln(tw, strings.Join(header, "\t"))
 	for _, l := range r.Lookups {
@@ -73,7 +60,7 @@ func writeDNS(w io.Writer, r runner.Report) {
 		for i := range r.Resolvers {
 			cell := "-"
 			if i < len(l.Results) {
-				cell = lookupCell(l.Results[i])
+				cell = present.Lookup(l.Results[i])
 			}
 			cells = append(cells, cell)
 		}
@@ -84,24 +71,6 @@ func writeDNS(w io.Writer, r runner.Report) {
 		fmt.Fprintf(w, "  %s\n", r.DNSNote)
 	}
 	fmt.Fprintln(w)
-}
-
-func lookupCell(r dns.Result) string {
-	if r.Unmeasured {
-		return "not measured"
-	}
-	if r.Err != nil {
-		return "failed"
-	}
-	return formatDuration(r.Duration)
-}
-
-func formatDuration(d time.Duration) string {
-	// Windows reports whole milliseconds, so a decimal would claim precision it lacks.
-	if r := d.Round(100 * time.Microsecond); r < 10*time.Millisecond && r%time.Millisecond != 0 {
-		return fmt.Sprintf("%.1fms", float64(d)/float64(time.Millisecond))
-	}
-	return fmt.Sprintf("%dms", d.Round(time.Millisecond)/time.Millisecond)
 }
 
 func writeRoute(w io.Writer, r runner.Report) {
@@ -119,16 +88,16 @@ func writeRoute(w io.Writer, r runner.Report) {
 			if p.Address == traceroute.NoReply {
 				probes = append(probes, traceroute.NoReply)
 			} else {
-				probes = append(probes, formatDuration(p.RTT))
+				probes = append(probes, present.Duration(p.RTT))
 			}
 		}
 		median := ""
 		if h.Address != traceroute.NoReply {
-			median = formatDuration(h.RTT)
+			median = present.Duration(h.RTT)
 		}
 		// The note is left off when empty, so the line does not end in padding.
 		fmt.Fprintf(tw, "  %d\t%s\t%s\t(%s)", h.TTL, h.Address, median, strings.Join(probes, " "))
-		if note := hopNote(h); note != "" {
+		if note := present.HopNote(h); note != "" {
 			fmt.Fprintf(tw, "\t%s", note)
 		}
 		fmt.Fprintln(tw)
@@ -137,16 +106,4 @@ func writeRoute(w io.Writer, r runner.Report) {
 	if r.TraceNote != "" {
 		fmt.Fprintf(w, "  %s\n", r.TraceNote)
 	}
-}
-
-func hopNote(h traceroute.Hop) string {
-	switch {
-	case errors.Is(h.Err, traceroute.ErrUnreachable):
-		return "destination unreachable"
-	case errors.Is(h.Err, traceroute.ErrProbeFailed):
-		return "probe failed"
-	case h.Final:
-		return "destination"
-	}
-	return ""
 }

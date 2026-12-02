@@ -28,8 +28,9 @@ import (
 )
 
 const (
-	// A lookup slower than this, or that failed, counts as slow.
-	slowLookup = 100 * time.Millisecond
+	// SlowLookup is the time above which a lookup, like a failed one, counts
+	// as slow. It is exported so that views can highlight such lookups.
+	SlowLookup = 100 * time.Millisecond
 	// Fewer benchmark hostnames than this cannot establish "most of them".
 	minHosts = 3
 
@@ -138,7 +139,7 @@ func Diagnose(lookups []HostLookup, hops []traceroute.Hop) Diagnosis {
 type resolverStats struct {
 	total      int
 	unmeasured int
-	slow       int // failed, or slower than slowLookup; among the measured
+	slow       int // failed, or slower than SlowLookup; among the measured
 	failed     int // among the measured
 }
 
@@ -169,7 +170,7 @@ func analyzeDNS(lookups []HostLookup) (finding *Finding, gaps []string) {
 			case r.Err != nil:
 				s.failed++
 				s.slow++
-			case r.Duration > slowLookup:
+			case r.Duration > SlowLookup:
 				s.slow++
 			}
 		}
@@ -211,7 +212,7 @@ func analyzeDNS(lookups []HostLookup) (finding *Finding, gaps []string) {
 			}
 		}
 		summary := fmt.Sprintf("Your DNS server is slow: lookups through it failed or took over %v for %d of %d benchmark hostnames, while %s did so for only %d of %d. Switching DNS server should help.",
-			slowLookup, configured.slow, configured.measured(),
+			SlowLookup, configured.slow, configured.measured(),
 			resolverName(best), stats[best].slow, stats[best].measured())
 		if configured.unmeasured > 0 {
 			summary += fmt.Sprintf(" (%d more hostnames were not measured.)", configured.unmeasured)
