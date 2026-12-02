@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -330,5 +331,21 @@ func TestLookupOne(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBenchmarkHosts(t *testing.T) {
+	seen := make(map[string]bool)
+	for _, h := range BenchmarkHosts {
+		if h == "" || h != strings.ToLower(h) || strings.ContainsAny(h, " /:") {
+			t.Errorf("%q is not a plain lowercase hostname", h)
+		}
+		if seen[h] {
+			t.Errorf("%q is listed twice", h)
+		}
+		seen[h] = true
+	}
+	if len(BenchmarkHosts) < 3 {
+		t.Errorf("%d benchmark hostnames, want enough for a majority", len(BenchmarkHosts))
 	}
 }
