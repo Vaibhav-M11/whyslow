@@ -157,3 +157,7 @@ go test ./internal/traceroute -run Live -v -live    # trace a real route
 | `internal/runner` | Runs both measurements together and reports progress |
 | `internal/tui` | Live view, built with Bubble Tea |
 | `internal/present` | Formatting shared by both views |
+
+## License
+
+[MIT](LICENSE)
