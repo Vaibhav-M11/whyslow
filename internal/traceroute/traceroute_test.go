@@ -439,3 +439,30 @@ func TestRunDoesNotReportTheHopCutOffByTheBudget(t *testing.T) {
 		t.Errorf("%d hops reported, want only the completed one", len(reported))
 	}
 }
+
+// A probe's read deadline is capped at the context's, and the socket can time
+// out a moment before the context notices its own deadline has passed.
+func timesOutJustBeforeDeadline(ctx context.Context, _ int, _ time.Duration) (Probe, bool, error) {
+	deadline, _ := ctx.Deadline()
+	time.Sleep(time.Until(deadline) - 20*time.Millisecond)
+	return Probe{}, false, context.DeadlineExceeded
+}
+
+func TestRunBudgetExpiryNoticedEarlyIsStillABudgetStop(t *testing.T) {
+	res, err := run(context.Background(), timesOutJustBeforeDeadline, Options{Budget: 100 * time.Millisecond})
+
+	if err != nil || res.Stop != StopBudget {
+		t.Errorf("stop = %v, err = %v; want %v and no error", res.Stop, err, StopBudget)
+	}
+}
+
+func TestRunCallerDeadlineNoticedEarlyIsNotABudgetStop(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	res, err := run(ctx, timesOutJustBeforeDeadline, Options{Budget: time.Minute})
+
+	if !errors.Is(err, context.DeadlineExceeded) || res.Stop != StopNone {
+		t.Errorf("stop = %v, err = %v; want the caller's deadline as an error", res.Stop, err)
+	}
+}

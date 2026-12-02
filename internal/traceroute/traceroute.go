@@ -203,6 +203,11 @@ func run(ctx context.Context, probe probeFunc, opts Options) (Result, error) {
 			}
 			p, last, err := probe(budgetCtx, ttl, opts.Timeout)
 			if err != nil {
+				// A probe capped at the context's deadline can time out just
+				// before the context notices. Wait, so the cause is clear.
+				if errors.Is(err, context.DeadlineExceeded) {
+					<-budgetCtx.Done()
+				}
 				if outOfTime() {
 					return Result{hops, StopBudget}, nil
 				}
