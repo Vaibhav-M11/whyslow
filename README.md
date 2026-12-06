@@ -46,15 +46,28 @@ q quit · the full report is printed on exit
 
 *Output from a real run, with the router addresses replaced.*
 
-## Run it
+## Install
 
 You need Go 1.26 or later.
+
+```sh
+go install github.com/Vaibhav-M11/whyslow@latest
+```
+
+This puts a `whyslow` program in `$(go env GOPATH)/bin`, or in `GOBIN` if you
+have set it. Make sure that folder is on your `PATH`.
+
+## Run it
+
+From a clone of this repository:
 
 ```sh
 go run .                      # trace to 8.8.8.8
 go run . example.com          # trace to another host
 go run . --plain              # no live view, print the report only
 ```
+
+An installed copy takes the same arguments, for example `whyslow example.com`.
 
 To build a binary:
 
@@ -75,8 +88,8 @@ single line of medians, so the hops stay visible.
 | System  | Traceroute needs |
 |---------|------------------|
 | Windows | Nothing extra |
-| Linux   | Root, or `sudo setcap cap_net_raw+ep ./whyslow` |
-| macOS   | Root (`sudo ./whyslow`) |
+| Linux   | Root, or `sudo setcap cap_net_raw+ep <path to whyslow>` |
+| macOS   | Root (`sudo whyslow`) |
 
 Without them, `whyslow` skips the trace, says so, and checks DNS only. The
 verdict is then at best "inconclusive" unless DNS itself is the problem.
