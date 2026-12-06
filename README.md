@@ -1,5 +1,7 @@
 # whyslow
 
+[![CI](https://github.com/Vaibhav-M11/whyslow/actions/workflows/ci.yml/badge.svg)](https://github.com/Vaibhav-M11/whyslow/actions/workflows/ci.yml)
+
 A terminal tool that explains **why** an internet connection is slow, not only
 how fast it is.
 
@@ -130,7 +132,8 @@ missing data is never treated as a pass or a failure.
 - The thresholds are judgment calls based on a healthy connection. **They have
   not been validated on a genuinely slow one.**
 - The dead-DNS-server case has only been simulated.
-- The macOS build compiles but has never been run.
+- On macOS the unit tests pass in CI, but a real trace there has never been
+  run, because CI has no root access.
 - IPv4 only, and the trace uses ICMP. Many destinations ignore ICMP, which ends
   the trace early without meaning that anything is wrong.
 - If your configured DNS server is a local cache, such as `systemd-resolved` on
