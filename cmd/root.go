@@ -42,7 +42,8 @@ func newRootCmd(run runFunc) *cobra.Command {
 			"without it whyslow skips the trace and says so, and diagnoses from DNS alone.\n\n" +
 			"In a terminal the run is shown live, and the report is printed when you quit.\n" +
 			"If the output is piped or redirected, only the report is printed.",
-		Args: cobra.MaximumNArgs(1),
+		Version: version(),
+		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true
 			target := runner.DefaultTarget

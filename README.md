@@ -68,6 +68,7 @@ go run . --plain              # no live view, print the report only
 ```
 
 An installed copy takes the same arguments, for example `whyslow example.com`.
+`whyslow --version` prints the version, the Go version and the platform.
 
 To build a binary:
 
